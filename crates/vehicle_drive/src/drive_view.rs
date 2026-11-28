@@ -248,6 +248,12 @@ fn start_configured(
     terrain_name: &str,
 ) -> Result<(InteractiveDrive, Option<BodySkin>), String> {
     let deformable = DeformableSetup::for_drive(&drive, asset).and_then(|setup| {
+        println!(
+            "Restored linkage beams {} | source edges {:?} | unavailable source edges {:?}",
+            setup.imported.linkages.len(),
+            setup.imported.linkage_sources,
+            setup.imported.counts.unavailable_beams
+        );
         let substeps = setup.substeps;
         let (mut session, skin) = start_deformable(&drive, asset, setup)?;
         // Check that the first loaded tick and its skin can commit before

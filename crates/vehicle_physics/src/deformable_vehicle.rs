@@ -38,6 +38,9 @@ use crate::{
 };
 
 pub use crate::structural_mount::SuspensionMount;
+mod linkage;
+use linkage::Linkage;
+pub use linkage::{LinkageEndpoint, LinkageSpec};
 
 /// Structural rest geometry in vehicle-local coordinates.
 pub struct StructureSpec {
@@ -98,6 +101,7 @@ pub struct MountReaction {
 pub struct PreparedDeformableVehicle {
     structure: StructureSpec,
     axial_springs: Vec<ChassisAxialSpringSpec>,
+    linkages: Vec<Linkage>,
     implicit_chassis_beams: bool,
     mounts: [Mount; 4],
     vehicle: VehicleSpec,
@@ -176,6 +180,7 @@ impl PreparedDeformableVehicle {
         Ok(Self {
             structure,
             axial_springs,
+            linkages: Vec::new(),
             implicit_chassis_beams: false,
             vehicle,
             alignments,
@@ -191,6 +196,19 @@ impl PreparedDeformableVehicle {
     pub fn with_implicit_chassis_beams(mut self) -> Self {
         self.implicit_chassis_beams = true;
         self
+    }
+
+    /// Add authored links at non-spinning upright points, ordered FL, FR, RL, RR.
+    pub fn with_linkages(mut self, specs: Vec<LinkageSpec>) -> Result<Self, DeformableError> {
+        let bodies = std::array::from_fn(|i| RimMotion {
+            centre: self.vehicle.wheels[i].unwrap().centre_m.as_dvec3(),
+            ..Default::default()
+        });
+        self.linkages = specs
+            .into_iter()
+            .map(|spec| Linkage::prepare(spec, &self.structure.nodes, &bodies))
+            .collect::<Result<_, _>>()?;
+        Ok(self)
     }
 
     pub fn spawn(
@@ -325,6 +343,7 @@ impl PreparedDeformableVehicle {
         let body = world
             .spawn(DeformableBody {
                 chassis,
+                linkages: self.linkages.clone(),
                 collision,
                 obstacles: obstacles.chassis,
                 tyre_obstacles: obstacles.tyres.is_some(),
@@ -384,6 +403,7 @@ struct Snapshot {
 #[derive(Component)]
 pub struct DeformableBody {
     chassis: Chassis,
+    linkages: Vec<Linkage>,
     collision: ChassisCollision,
     obstacles: Option<Arc<StaticCollisionMesh>>,
     tyre_obstacles: bool,
@@ -396,6 +416,12 @@ pub struct DeformableBody {
 }
 
 impl DeformableBody {
+    /// Link material states in the builder's input order.
+    pub fn linkage_damage(
+        &self,
+    ) -> impl ExactSizeIterator<Item = crate::beam_damage::BeamDamage> + '_ {
+        self.linkages.iter().map(|link| link.damage)
+    }
     pub fn chassis(&self) -> &Chassis {
         &self.chassis
     }
@@ -727,7 +753,33 @@ impl DeformableBody {
             ))
         });
         let mut trials = [fl?, fr?, rl?, rr?];
-        let nodes = self.chassis.stage_loaded_step(dt, gravity)?;
+        if !self.linkages.is_empty() {
+            let bodies = std::array::from_fn(|i| trials[i].0.previous);
+            let edges = self
+                .linkages
+                .iter()
+                .filter_map(|link| link.edge(self.chassis.nodes(), &bodies, dt).transpose())
+                .collect::<Result<Vec<_>, _>>()?;
+            let rigid = trials
+                .iter()
+                .map(|(wheel, ..)| crate::chassis::RigidStep {
+                    mass: wheel.inverse_mass.recip(),
+                    inverse_inertia: wheel.inverse_inertia,
+                    velocity: wheel.hub.linear_velocity.as_dvec3(),
+                    angular_velocity: wheel.hub.angular_velocity.as_dvec3(),
+                })
+                .collect::<Vec<_>>();
+            let increments = self
+                .chassis
+                .stage_coupled_step(dt, gravity, &rigid, &edges)?;
+            for (i, (wheel, ..)) in trials.iter_mut().enumerate() {
+                wheel.dv += increments[2 * i];
+                wheel.dw += increments[2 * i + 1];
+            }
+        } else {
+            self.chassis.stage_loaded_step(dt, gravity)?;
+        }
+        let nodes = self.chassis.trial_nodes();
         let mut reactions = [MountReaction::default(); 4];
         let [a, b, c, d] = std::array::from_fn(|i| {
             self.corners[i]
@@ -798,12 +850,25 @@ impl DeformableBody {
             }
             reactions[i] = wheel.reaction;
         }
+        let mut next_damage = Vec::new();
         let contact = self.chassis.complete_loaded_step(
             dt,
             self.obstacles
                 .as_deref()
                 .map(|world| (&self.collision, world)),
             |nodes| {
+                let bodies = std::array::from_fn(|i| {
+                    let (hub_pos, hub_rot) = wheels
+                        .get(self.corners[i].wheel.hub)
+                        .map(|(_, pos, rot)| (pos, rot))
+                        .unwrap();
+                    rim_motion(hub_pos, hub_rot, &final_bodies[i].0)
+                });
+                next_damage = self
+                    .linkages
+                    .iter()
+                    .map(|link| link.trial_damage(nodes, &bodies))
+                    .collect::<Result<_, _>>()?;
                 for (i, corner) in self.corners.iter().enumerate() {
                     let patch = corner
                         .mount
@@ -817,6 +882,9 @@ impl DeformableBody {
                 Ok::<_, DeformableError>(())
             },
         )?;
+        for (link, damage) in self.linkages.iter_mut().zip(next_damage) {
+            link.damage = damage;
+        }
         for ((_, hub, rim, _, _), (hub_state, rim_state)) in trials.into_iter().zip(final_bodies) {
             *solvers.get_mut(hub).unwrap() = hub_state;
             *solvers.get_mut(rim).unwrap() = rim_state;

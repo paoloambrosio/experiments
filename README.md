@@ -33,7 +33,7 @@ cargo run -p vehicle_lab -- --drop-report
 
 Regular lab builds use compiler optimisations. Add `--no-vsync` to run without the display's refresh cap where supported, or `--benchmark` to time preparation and a real-time replay in the lab window. [Performance controls and measurement](docs/user/README.md#performance)
 
-- `vehicle_physics` advances deformable tyres and chassis with a windowless solver. The core supports analytic surfaces, triangle roads, and swept contact with static obstacles. Its optional Avian integration provides a configurable four-wheel assembly, authored wheel alignment, suspension, steering, drive torque, and braking.
+- `vehicle_physics` advances deformable tyres and chassis with a windowless solver. The core supports analytic surfaces, triangle roads, and swept contact with static obstacles. Its optional Avian integration provides a configurable four-wheel assembly, authored wheel alignment, suspension and anti-roll beam forces, steering, drive torque, and braking.
 - `vehicle_lab` runs visual experiments and headless reports for tyre loading, grip, handling, and impacts. Its imported-car reports use the bundled reference car and test track.
 - `vehicle_assets` defines shared terrain geometry and vehicle assets with rigid-body and soft-body inputs. It includes the project-authored Rigs of Rods car and test track.
 - `vehicle_drive` drives a live deformable car on the bundled track or loads your own RoR archives through `--config`. It also provides terrain and parked car viewers and a textured frontal crash replay. [Driving and inspection](docs/user/README.md#drive-on-the-reference-track)

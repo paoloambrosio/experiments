@@ -42,10 +42,14 @@ pub(crate) fn run(setup: &DriveSetup, asset: &VehicleAsset, target: &str) -> Res
     );
     for (i, mount) in mounts.iter().enumerate() {
         println!(
-            "{} | mount nodes {mount:?} | {} rigid upright links and {} links represented by the suspension",
+            "{} | mount nodes {mount:?} | {} rigid upright links and {} restored suspension links",
             WHEEL_NAMES[i], counts.upright_internal[i], counts.suspension_links[i]
         );
     }
+    println!(
+        "Restored linkage source edges {:?}",
+        crash.vehicle.imported.linkage_sources
+    );
     println!(
         "Unavailable source beams {:?} | unavailable source panels {:?} | links across uprights {} | upright contact nodes represented by wheel collision {}",
         counts.unavailable_beams,
@@ -697,6 +701,28 @@ mod tests {
                 source_line: 1,
             });
         let terrain = reference::terrain().unwrap();
+        let cross = [vehicle_assets::NodeId(12), vehicle_assets::NodeId(15)];
+        let material = vehicle
+            .vehicle
+            .physics
+            .structure
+            .as_ref()
+            .unwrap()
+            .beams
+            .iter()
+            .flatten()
+            .next()
+            .copied()
+            .unwrap();
+        vehicle.vehicle.edges.push(cross);
+        vehicle
+            .vehicle
+            .physics
+            .structure
+            .as_mut()
+            .unwrap()
+            .beams
+            .push(Some(material));
         let setup = DriveSetup::new(&terrain, &vehicle, AlignmentMode::Authored).unwrap();
         assert_eq!(setup.wheel_visuals().map(|(i, _)| i), [1, 3, 2, 0]);
         let assembly = vehicle_scene::crash::assemble(
@@ -715,6 +741,34 @@ mod tests {
         assert_eq!(shock.free_length_m, f64::from(1.4_f32));
         assert_eq!(assembly.counts.upright_internal, [1; 4]);
         assert_eq!(assembly.counts.suspension_links, [1; 4]);
+        assert_eq!(assembly.linkages.len(), 5);
+        assert_eq!(assembly.counts.cross_upright, 1);
+        for (link, &source) in assembly.linkages.iter().zip(&assembly.linkage_sources) {
+            let edge = vehicle.vehicle.edges[source];
+            let beam = vehicle.vehicle.physics.structure.as_ref().unwrap().beams[source].unwrap();
+            assert_eq!(
+                link.coefficients.stiffness,
+                f64::from(beam.stiffness_n_per_m)
+            );
+            assert_eq!(link.coefficients.damping, f64::from(beam.damping_ns_per_m));
+            for (endpoint, node) in link.endpoints.into_iter().zip(edge) {
+                match endpoint {
+                    vehicle_physics::deformable_vehicle::LinkageEndpoint::ChassisNode(i) => {
+                        assert_eq!(assembly.source.nodes[i], node.0)
+                    }
+                    vehicle_physics::deformable_vehicle::LinkageEndpoint::Upright {
+                        corner,
+                        offset_m,
+                    } => {
+                        let centre = assembly.specification.wheels[corner].unwrap().centre_m;
+                        assert!(offset_m.abs_diff_eq(
+                            (vehicle.vehicle.nodes[node.0] - centre).as_dvec3(),
+                            1e-9
+                        ));
+                    }
+                }
+            }
+        }
         assert!(
             assembly
                 .structure

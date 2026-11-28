@@ -1,63 +1,68 @@
-//! Linearized backward Euler for the axial chassis springs and dampers.
-//! Suspension impulses and swept contacts still use the resulting trial
-//! velocities before committing node positions and material damage.
-
+//! Linearized backward Euler for nodal and upright axial links.
+use super::{Beam, ChassisBeamKind, ChassisError, ChassisNode, checked_length};
 use bevy_math::{DMat3, DVec3};
 
-use super::{Beam, ChassisBeamKind, ChassisError, ChassisNode, checked_length};
-
 #[derive(Debug, Clone)]
-struct Edge {
-    endpoints: [usize; 2],
-    axis: DVec3,
-    // dt * k * extension (N·s) and dt * (c + dt * k) (kg).
-    spring_impulse: f64,
-    coefficient: f64,
-    unilateral: bool,
-    active: bool,
+pub(crate) struct Edge {
+    pub terms: [(usize, DVec3); 4],
+    pub count: usize,
+    pub spring_impulse: f64,
+    pub coefficient: f64,
+    pub unilateral: bool,
+    pub active: bool,
 }
-
 impl Edge {
-    fn apply(&self, values: &[DVec3]) -> DVec3 {
-        let [a, b] = self.endpoints;
-        self.axis * (self.coefficient * (values[a] - values[b]).dot(self.axis))
+    fn speed(&self, values: &[DVec3]) -> f64 {
+        if self.count == 2 {
+            let [(a, _), (b, axis), ..] = self.terms;
+            return (values[b] - values[a]).dot(axis);
+        }
+        self.terms[..self.count]
+            .iter()
+            .map(|&(i, axis)| axis.dot(values[i]))
+            .sum()
     }
-
     fn should_activate(&self, velocities: &[DVec3]) -> bool {
-        self.spring_impulse < self.apply(velocities).dot(self.axis)
+        self.spring_impulse + self.coefficient * self.speed(velocities) < 0.0
     }
 }
-
+pub(crate) struct RigidStep {
+    pub mass: f64,
+    pub inverse_inertia: DMat3,
+    pub velocity: DVec3,
+    pub angular_velocity: DVec3,
+}
 #[derive(Debug, Clone)]
-pub(super) struct BeamSolver {
+pub(crate) struct BeamSolver {
     edges: Vec<Edge>,
+    old_velocity: Vec<DVec3>,
     velocities: Vec<DVec3>,
     velocity_delta: Vec<DVec3>,
     rhs: Vec<DVec3>,
+    masses: Vec<DMat3>,
     inverse_blocks: Vec<DMat3>,
     residual: Vec<DVec3>,
     direction: Vec<DVec3>,
     product: Vec<DVec3>,
 }
-
 impl BeamSolver {
     pub(super) fn new(nodes: usize, beams: usize) -> Self {
         Self {
             edges: Vec::with_capacity(beams),
+            old_velocity: Vec::new(),
             velocities: vec![DVec3::ZERO; nodes],
             velocity_delta: vec![DVec3::ZERO; nodes],
             rhs: vec![DVec3::ZERO; nodes],
+            masses: Vec::new(),
             inverse_blocks: vec![DMat3::ZERO; nodes],
             residual: vec![DVec3::ZERO; nodes],
             direction: vec![DVec3::ZERO; nodes],
             product: vec![DVec3::ZERO; nodes],
         }
     }
-
     pub(super) fn reset(&mut self) {
         self.velocity_delta.fill(DVec3::ZERO);
     }
-
     pub(super) fn predict(
         &mut self,
         nodes: &[ChassisNode],
@@ -66,12 +71,50 @@ impl BeamSolver {
         dt: f64,
         gravity: DVec3,
     ) -> Result<(), ChassisError> {
+        self.predict_coupled(nodes, beams, next, dt, gravity, &[], &[])
+            .map(|_| ())
+    }
+    pub(super) fn predict_coupled(
+        &mut self,
+        nodes: &[ChassisNode],
+        beams: &[Beam],
+        next: &mut [ChassisNode],
+        dt: f64,
+        gravity: DVec3,
+        bodies: &[RigidStep],
+        links: &[Edge],
+    ) -> Result<Vec<DVec3>, ChassisError> {
         if !dt.is_finite() || dt <= 0.0 {
             return Err(ChassisError::InvalidTimestep);
         }
-        for (velocity, node) in self.velocities.iter_mut().zip(nodes) {
-            *velocity = node.velocity_mps;
+        let size = nodes.len() + 2 * bodies.len();
+        for buffer in [
+            &mut self.velocities,
+            &mut self.velocity_delta,
+            &mut self.rhs,
+            &mut self.residual,
+            &mut self.direction,
+            &mut self.product,
+        ] {
+            buffer.resize(size, DVec3::ZERO);
         }
+        self.inverse_blocks.resize(size, DMat3::ZERO);
+        self.masses.clear();
+        self.old_velocity.clear();
+        for node in nodes {
+            self.masses
+                .push(DMat3::from_diagonal(DVec3::splat(node.mass_kg)));
+            self.old_velocity.push(node.velocity_mps);
+        }
+        for body in bodies {
+            self.masses.extend([
+                DMat3::from_diagonal(DVec3::splat(body.mass)),
+                body.inverse_inertia.inverse(),
+            ]);
+            self.old_velocity
+                .extend([body.velocity, body.angular_velocity]);
+        }
+        self.velocities.copy_from_slice(&self.old_velocity);
         self.edges.clear();
         for (index, beam) in beams.iter().enumerate() {
             if beam.damage.broken() {
@@ -85,30 +128,30 @@ impl BeamSolver {
             if unilateral && extension > 0.0 {
                 continue;
             }
+            let axis = delta / length;
             let material = beam.spec.coefficients;
-            let mut edge = Edge {
-                endpoints: [a, b],
-                axis: delta / length,
+            self.edges.push(Edge {
+                count: 2,
+                terms: [(a, -axis), (b, axis), (a, DVec3::ZERO), (a, DVec3::ZERO)],
                 spring_impulse: dt * material.stiffness * extension,
                 coefficient: dt * (material.damping + dt * material.stiffness),
                 unilateral,
                 active: true,
-            };
-            edge.active = !unilateral || edge.should_activate(&self.velocities);
-            self.edges.push(edge);
+            });
         }
-
-        // A compression support may switch as the solved velocity changes.
-        // Rebuild the active set until no support would pull in tension.
+        self.edges.extend_from_slice(links);
+        for edge in &mut self.edges {
+            edge.active = !edge.unilateral || edge.should_activate(&self.velocities);
+        }
         for _ in 0..8 {
-            self.solve(nodes, dt * gravity)?;
-            for ((velocity, node), &delta) in self
+            self.solve(nodes.len(), dt * gravity)?;
+            for ((velocity, &old), &delta) in self
                 .velocities
                 .iter_mut()
-                .zip(nodes)
+                .zip(&self.old_velocity)
                 .zip(&self.velocity_delta)
             {
-                *velocity = node.velocity_mps + delta;
+                *velocity = old + delta;
             }
             let mut changed = false;
             for edge in self.edges.iter_mut().filter(|edge| edge.unilateral) {
@@ -123,61 +166,70 @@ impl BeamSolver {
                         ..*node
                     };
                 }
-                return Ok(());
+                return Ok(self.velocity_delta[nodes.len()..].to_vec());
             }
         }
         Err(ChassisError::BeamSolveDidNotConverge)
     }
-
-    fn solve(&mut self, nodes: &[ChassisNode], gravity_delta: DVec3) -> Result<(), ChassisError> {
-        for (i, node) in nodes.iter().enumerate() {
-            self.rhs[i] = node.mass_kg * gravity_delta;
-            self.inverse_blocks[i] = DMat3::from_diagonal(DVec3::splat(node.mass_kg));
+    fn solve(&mut self, nodes: usize, gravity_delta: DVec3) -> Result<(), ChassisError> {
+        for (i, mass) in self.masses.iter().enumerate() {
+            self.rhs[i] = if i < nodes {
+                *mass * gravity_delta
+            } else {
+                DVec3::ZERO
+            };
+            self.inverse_blocks[i] = *mass;
         }
         for edge in self.edges.iter().filter(|edge| edge.active) {
-            let [a, b] = edge.endpoints;
-            let old_relative_speed = (nodes[b].velocity_mps - nodes[a].velocity_mps).dot(edge.axis);
-            let impulse = (edge.spring_impulse + edge.coefficient * old_relative_speed) * edge.axis;
-            self.rhs[a] += impulse;
-            self.rhs[b] -= impulse;
-            let axis = edge.axis;
-            let scaled = edge.coefficient * axis;
-            let block = DMat3::from_cols(axis.x * scaled, axis.y * scaled, axis.z * scaled);
-            self.inverse_blocks[a] += block;
-            self.inverse_blocks[b] += block;
+            let impulse = edge.spring_impulse + edge.coefficient * edge.speed(&self.old_velocity);
+            for &(i, axis) in &edge.terms[..edge.count] {
+                self.rhs[i] -= impulse * axis;
+                let scaled = edge.coefficient * axis;
+                self.inverse_blocks[i] +=
+                    DMat3::from_cols(axis.x * scaled, axis.y * scaled, axis.z * scaled);
+            }
         }
-        // Keep the off-axis terms of each node's diagonal block. A beam
-        // accelerating several coordinate axes is still one axial mode.
         for block in &mut self.inverse_blocks {
             *block = block.inverse();
+            if !block.is_finite() {
+                return Err(ChassisError::NonFiniteStep);
+            }
         }
-        // Solve for the velocity increment. The last increment is usually a
-        // close guess, even while the vehicle has a large rigid velocity.
-        apply_matrix(nodes, &self.edges, &self.velocity_delta, &mut self.product);
+        apply_matrix(
+            &self.masses,
+            nodes,
+            &self.edges,
+            &self.velocity_delta,
+            &mut self.product,
+        );
         let mut cold_error = 0.0;
-        for i in 0..nodes.len() {
+        for i in 0..self.masses.len() {
             self.residual[i] = self.rhs[i] - self.product[i];
             self.direction[i] = self.inverse_blocks[i] * self.residual[i];
             cold_error += self.rhs[i].dot(self.inverse_blocks[i] * self.rhs[i]);
         }
         let mut error = dot(&self.residual, &self.direction);
         let tolerance = (cold_error * 1e-10).max(1e-16);
-        // Preconditioned conjugate gradient. The positive node masses and
-        // nonnegative axis coefficients make the system positive definite.
-        for _ in 0..64 {
+        for _ in 0..128 {
             if !error.is_finite() {
                 return Err(ChassisError::NonFiniteStep);
             }
             if error <= tolerance {
                 return Ok(());
             }
-            apply_matrix(nodes, &self.edges, &self.direction, &mut self.product);
+            apply_matrix(
+                &self.masses,
+                nodes,
+                &self.edges,
+                &self.direction,
+                &mut self.product,
+            );
             let alpha = error / dot(&self.direction, &self.product);
             if !alpha.is_finite() {
                 return Err(ChassisError::NonFiniteStep);
             }
             let mut next_error = 0.0;
-            for i in 0..nodes.len() {
+            for i in 0..self.masses.len() {
                 self.velocity_delta[i] += alpha * self.direction[i];
                 self.residual[i] -= alpha * self.product[i];
                 self.product[i] = self.inverse_blocks[i] * self.residual[i];
@@ -195,23 +247,30 @@ impl BeamSolver {
         Err(ChassisError::BeamSolveDidNotConverge)
     }
 }
-
-fn apply_matrix(nodes: &[ChassisNode], edges: &[Edge], values: &[DVec3], result: &mut [DVec3]) {
-    for ((result, &value), node) in result.iter_mut().zip(values).zip(nodes) {
-        *result = node.mass_kg * value;
+fn apply_matrix(
+    masses: &[DMat3],
+    nodes: usize,
+    edges: &[Edge],
+    values: &[DVec3],
+    result: &mut [DVec3],
+) {
+    for (i, ((result, &value), mass)) in result.iter_mut().zip(values).zip(masses).enumerate() {
+        *result = if i < nodes {
+            mass.x_axis.x * value
+        } else {
+            *mass * value
+        };
     }
     for edge in edges.iter().filter(|edge| edge.active) {
-        let [a, b] = edge.endpoints;
-        let response = edge.apply(values);
-        result[a] += response;
-        result[b] -= response;
+        let response = edge.coefficient * edge.speed(values);
+        for &(i, axis) in &edge.terms[..edge.count] {
+            result[i] += response * axis;
+        }
     }
 }
-
 fn dot(a: &[DVec3], b: &[DVec3]) -> f64 {
     a.iter().zip(b).map(|(a, b)| a.dot(*b)).sum()
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;

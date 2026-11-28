@@ -30,6 +30,7 @@ const THROTTLE: DriverInput = DriverInput {
 };
 
 pub(crate) fn report() -> Result<(), Box<dyn Error>> {
+    crate::coupled_chassis_report::linkage_report()?;
     passive_shock_settling()?;
     let terrain = reference::terrain()?;
     dense_idle::run(&terrain)?;

@@ -158,6 +158,9 @@ impl DeformableSetup {
             self.imported.axial_springs,
         )
         .map_err(|error| error.to_string())?;
+        vehicle = vehicle
+            .with_linkages(self.imported.linkages)
+            .map_err(|error| error.to_string())?;
         if self.implicit_chassis_beams {
             vehicle = vehicle.with_implicit_chassis_beams();
         }

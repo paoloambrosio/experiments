@@ -13,6 +13,8 @@ use crate::static_collision::{
 
 #[cfg(feature = "avian")]
 mod implicit;
+#[cfg(feature = "avian")]
+pub(crate) use implicit::{Edge as CoupledEdge, RigidStep};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ChassisNode {
@@ -477,6 +479,33 @@ impl Chassis {
             self.nodes.len(),
             self.beams.len(),
         ));
+    }
+
+    #[cfg(feature = "avian")]
+    pub(crate) fn stage_coupled_step(
+        &mut self,
+        dt: f64,
+        gravity: DVec3,
+        bodies: &[RigidStep],
+        links: &[CoupledEdge],
+    ) -> Result<Vec<DVec3>, ChassisError> {
+        if self.implicit_beams.is_none() {
+            self.use_implicit_beams();
+        }
+        self.implicit_beams.as_mut().unwrap().predict_coupled(
+            &self.nodes,
+            &self.beams,
+            &mut self.next_nodes,
+            dt,
+            gravity,
+            bodies,
+            links,
+        )
+    }
+
+    #[cfg(feature = "avian")]
+    pub(crate) fn trial_nodes(&mut self) -> &mut [ChassisNode] {
+        &mut self.next_nodes
     }
 
     fn predict(&mut self, dt_seconds: f64, gravity: DVec3) -> Result<(), ChassisError> {

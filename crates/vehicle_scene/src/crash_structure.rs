@@ -5,7 +5,7 @@ use vehicle_physics::{
     chassis::{
         BeamCoefficients, ChassisAxialSpringSpec, ChassisBeamKind, ChassisBeamSpec, ChassisNode,
     },
-    deformable_vehicle::{StructureSpec, SuspensionMount},
+    deformable_vehicle::{LinkageEndpoint, LinkageSpec, StructureSpec, SuspensionMount},
     static_collision::ContactFeature,
     vehicle_assembly::{VehicleSpec, WHEEL_NAMES},
 };
@@ -54,6 +54,8 @@ pub struct ImportedStructure {
     pub counts: ConversionCounts,
     pub mounts: [[usize; 3]; 4],
     pub axial_springs: Vec<ChassisAxialSpringSpec>,
+    pub linkages: Vec<LinkageSpec>,
+    pub linkage_sources: Vec<usize>,
 }
 
 pub fn assemble(
@@ -121,28 +123,22 @@ pub fn assemble(
     }; 4];
     let mut mount_sources = [[0; 3]; 4];
     let mut beams = Vec::new();
+    let mut linkages = Vec::new();
+    let mut linkage_sources = Vec::new();
     for (i, (&edge, authored_beam)) in asset.edges.iter().zip(&authored.beams).enumerate() {
         let Some(beam) = authored_beam else {
             counts.unavailable_beams.push(i);
             continue;
         };
-        let endpoints = match edge.map(|id| owners[id.0]) {
-            [NodeOwner::Chassis(a), NodeOwner::Chassis(b)] => [a, b],
-            [NodeOwner::Upright(a), NodeOwner::Upright(b)] if a == b => {
-                counts.upright_internal[a] += 1;
-                continue;
-            }
-            [NodeOwner::Upright(_), NodeOwner::Upright(_)] => {
-                counts.cross_upright += 1;
-                continue;
-            }
-            [NodeOwner::Upright(i), _] | [_, NodeOwner::Upright(i)] => {
-                counts.suspension_links[i] += 1;
-                continue;
-            }
-        };
-        let [a, b] = endpoints.map(|i| nodes[i].position_m);
-        let length = a.distance(b);
+        let ownership = edge.map(|id| owners[id.0]);
+        if let [NodeOwner::Upright(a), NodeOwner::Upright(b)] = ownership
+            && a == b
+        {
+            counts.upright_internal[a] += 1;
+            continue;
+        }
+        let length = edge.map(|id| asset.nodes[id.0].as_dvec3());
+        let length = length[0].distance(length[1]);
         let stiffness = f64::from(beam.stiffness_n_per_m);
         if length == 0.0 || stiffness == 0.0 || beam.deformation_threshold_n == 0.0 {
             counts.unavailable_beams.push(i);
@@ -158,6 +154,40 @@ pub fn assemble(
             } => {
                 counts.support_extension_limits += usize::from(extension_limit_ratio.is_some());
                 ChassisBeamKind::CompressionSupport
+            }
+        };
+        let coefficients = BeamCoefficients {
+            stiffness,
+            damping: f64::from(beam.damping_ns_per_m),
+        };
+        let endpoints = match ownership {
+            [NodeOwner::Chassis(a), NodeOwner::Chassis(b)] => [a, b],
+            _ => {
+                match ownership {
+                    [NodeOwner::Upright(_), NodeOwner::Upright(_)] => counts.cross_upright += 1,
+                    [NodeOwner::Upright(corner), _] | [_, NodeOwner::Upright(corner)] => {
+                        counts.suspension_links[corner] += 1
+                    }
+                    _ => unreachable!(),
+                }
+                let endpoints = edge.map(|id| match owners[id.0] {
+                    NodeOwner::Chassis(i) => LinkageEndpoint::ChassisNode(i),
+                    NodeOwner::Upright(corner) => LinkageEndpoint::Upright {
+                        corner,
+                        offset_m: (asset.nodes[id.0]
+                            - specification.wheels[corner].unwrap().centre_m)
+                            .as_dvec3(),
+                    },
+                });
+                linkages.push(LinkageSpec {
+                    endpoints,
+                    coefficients,
+                    rest_length_m: length,
+                    kind,
+                    material: Some(material),
+                });
+                linkage_sources.push(i);
+                continue;
             }
         };
         source.beams.push(i);
@@ -278,6 +308,8 @@ pub fn assemble(
         counts,
         mounts: mount_sources,
         axial_springs,
+        linkages,
+        linkage_sources,
     })
 }
 

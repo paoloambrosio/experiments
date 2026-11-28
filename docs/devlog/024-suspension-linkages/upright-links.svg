@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 680 250" role="img" aria-labelledby="title">
+  <title id="title">Upright attachment points and differential travel</title>
+  <rect width="680" height="250" rx="8" fill="#f3f6fa"/>
+  <g fill="none" stroke="#23435b" stroke-width="3">
+    <rect x="65" y="65" width="40" height="110" rx="6"/>
+    <rect x="265" y="65" width="40" height="110" rx="6"/>
+    <path d="M105 80 265 160M105 160 265 80"/>
+    <rect x="390" y="40" width="40" height="110" rx="6"/>
+    <rect x="590" y="90" width="40" height="110" rx="6"/>
+  </g>
+  <g fill="none" stroke="#ac4a2f" stroke-width="3">
+    <path d="M430 55 590 185M430 135 590 105"/>
+    <path d="M410 30V10m-7 8 7-8 7 8M610 210v20m-7-8 7 8 7-8"/>
+  </g>
+  <g fill="#23435b" font-family="sans-serif" font-size="16" text-anchor="middle">
+    <text x="185" y="35">Equal wheel travel</text>
+    <text x="185" y="215">Attachment spacing preserved</text>
+    <text x="510" y="230">Opposite travel stretches a link</text>
+  </g>
+</svg>

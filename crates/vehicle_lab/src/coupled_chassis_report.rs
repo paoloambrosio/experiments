@@ -27,6 +27,169 @@ const HZ: usize = 60;
 const RATES: [u32; 2] = [3840, 7680];
 const MASS_KG: f64 = 920.0;
 
+pub(super) fn linkage_report() -> Result<(), Box<dyn Error>> {
+    use vehicle_physics::deformable_vehicle::{LinkageEndpoint, LinkageSpec};
+    let rate = 3840;
+    let mut tyre = ReferenceTyre::new(rate);
+    while !tyre.advance()? {}
+    let car = reference_car::specification();
+    // Inclined cross-upright links respond to differential travel. Their
+    // attachment heights differ by 0.6 m, providing an axial lever arm.
+    let links: Vec<_> = [[0, 1], [2, 3]]
+        .into_iter()
+        .flat_map(|[a, b]| {
+            [-1.0, 1.0].map(move |sign| {
+                let offsets = [DVec3::Y * (0.3 * sign), -DVec3::Y * (0.3 * sign)];
+                let points = [
+                    car.wheels[a].unwrap().centre_m.as_dvec3() + offsets[0],
+                    car.wheels[b].unwrap().centre_m.as_dvec3() + offsets[1],
+                ];
+                LinkageSpec {
+                    endpoints: [
+                        LinkageEndpoint::Upright {
+                            corner: a,
+                            offset_m: offsets[0],
+                        },
+                        LinkageEndpoint::Upright {
+                            corner: b,
+                            offset_m: offsets[1],
+                        },
+                    ],
+                    coefficients: BeamCoefficients {
+                        stiffness: 5_000_000.0,
+                        damping: 15_000.0,
+                    },
+                    rest_length_m: points[0].distance(points[1]),
+                    kind: Default::default(),
+                    material: None,
+                }
+            })
+        })
+        .collect();
+    let flat = road()?;
+    let linked = fixture([WheelAlignment::default(); 4])?.with_linkages(links.clone())?;
+    let mut bench = Bench::new(rate);
+    bench.spawn(&linked, &tyre, &flat, DVec3::ZERO, None)?;
+    let mut vertical_squared = 0.0;
+    let mut roll_squared = 0.0;
+    let mut reset_trace = Vec::new();
+    for tick in 0..10 * HZ {
+        bench.step(0.0, 0.0, 0.0)?;
+        if tick < HZ {
+            reset_trace.push(bench.body().chassis().nodes().to_vec());
+        }
+        if tick >= 8 * HZ {
+            let nodes = bench.body().chassis().nodes();
+            let velocity = nodes
+                .iter()
+                .map(|n| n.mass_kg * n.velocity_mps.y)
+                .sum::<f64>()
+                / MASS_KG;
+            vertical_squared += velocity * velocity;
+            let roll = bench
+                .body()
+                .mount_frame(0)
+                .unwrap()
+                .1
+                .to_euler(EulerRot::XYZ)
+                .2;
+            roll_squared += roll * roll;
+            if !bench.trace().road_n.iter().all(|n| n.is_finite()) {
+                return Err("non-finite settling wheel load".into());
+            }
+        }
+    }
+    let vertical_rms = (vertical_squared / (2 * HZ) as f64).sqrt();
+    let roll_rms = (roll_squared / (2 * HZ) as f64).sqrt().to_degrees();
+    println!("Linkage settling | vertical RMS {vertical_rms:.6} m/s | roll RMS {roll_rms:.6} deg");
+    if vertical_rms >= 0.01
+        || roll_rms >= 0.1
+        || bench
+            .body()
+            .chassis()
+            .beam_damage()
+            .chain(bench.body().linkage_damage())
+            .any(|damage| damage.permanent_length_change_m().abs() > 1e-9)
+    {
+        return Err("linkage fixture failed to settle without yield".into());
+    }
+    bench.spawn(&linked, &tyre, &flat, DVec3::ZERO, None)?;
+    for expected in reset_trace {
+        bench.step(0.0, 0.0, 0.0)?;
+        if !bench
+            .body()
+            .chassis()
+            .nodes()
+            .iter()
+            .zip(expected)
+            .all(|(a, b)| {
+                a.position_m.abs_diff_eq(b.position_m, 1e-9)
+                    && a.velocity_mps.abs_diff_eq(b.velocity_mps, 1e-9)
+            })
+        {
+            return Err("linkage reset changed the settling trace".into());
+        }
+    }
+
+    for (name, rows) in [
+        ("broad", [-60.0, 7.0, 7.5, 8.0, 8.5, 60.0]),
+        ("sharp", [-60.0, 7.0, 7.1, 7.2, 7.3, 60.0]),
+    ] {
+        let mut vertices = Vec::new();
+        for (row, z) in rows.into_iter().enumerate() {
+            for x in [-60.0, 0.0, 0.25, 1.5, 60.0] {
+                let raised = matches!(row, 2 | 3) && x >= 0.25;
+                vertices.push(DVec3::new(x, if raised { 0.06 } else { 0.0 }, z));
+            }
+        }
+        let mut faces = Vec::new();
+        for row in 0..5 {
+            for col in 0..4 {
+                let a = row * 5 + col;
+                faces.extend([[a, a + 1, a + 6], [a, a + 6, a + 5]]);
+            }
+        }
+        let bump = VehicleRoad::Triangles {
+            road: Arc::new(TriangleRoad::new(&vertices, &faces, 0.08)?),
+            contact: reference_car::road().contact_parameters(),
+        };
+        let mut peaks = Vec::new();
+        for enabled in [false, true] {
+            let vehicle = fixture([WheelAlignment::default(); 4])?
+                .with_linkages(if enabled { links.clone() } else { vec![] })?
+                .with_implicit_chassis_beams();
+            bench.spawn(&vehicle, &tyre, &bump, DVec3::Z * 3.0, None)?;
+            let mut peak = 0.0_f64;
+            for _ in 0..4 * HZ {
+                bench.step(0.0, 0.0, 0.0)?;
+                let roll = bench
+                    .body()
+                    .mount_frame(0)
+                    .unwrap()
+                    .1
+                    .to_euler(EulerRot::XYZ)
+                    .2
+                    .abs();
+                peak = peak.max(roll);
+            }
+            peaks.push(peak.to_degrees());
+        }
+        println!(
+            "One-wheel bump ({name}) | peak roll without links {:.4} deg | with links {:.4} deg",
+            peaks[0], peaks[1]
+        );
+        if !peaks
+            .iter()
+            .all(|peak| peak.is_finite() && *peak > 0.1 && *peak < 5.0)
+        {
+            return Err(
+                "linkage bump response was absent, non-finite, or exceeded five degrees".into(),
+            );
+        }
+    }
+    Ok(())
+}
+
 pub fn report() -> Result<(), Box<dyn Error>> {
     let mut baseline = None;
     for rate in RATES {
