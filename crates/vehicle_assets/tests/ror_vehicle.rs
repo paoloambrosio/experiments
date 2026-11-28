@@ -148,7 +148,7 @@ fn imports_shock_attachments_and_braced_uprights_in_shuffled_wheel_order() {
     for (i, &(x, z)) in corners.iter().enumerate() {
         writeln!(truck, "{},{},0.4,{x}", 12 + i, -z).unwrap();
     }
-    truck.push_str("24,1.2,0.4,-0.7\nbeams\n2,5\n2,8,s\n5,8\n2,11\n5,11\n8,11\n0,24\n0,24\n");
+    truck.push_str("24,1.2,0.15,-0.7\nbeams\n2,5\n2,8,s\n5,8\n2,11\n5,11\n8,11\n0,24\n0,24\n");
     for i in 0..4 {
         writeln!(truck, "{},{}\n{},{}", 3 * i, 12 + i, 3 * i + 1, 12 + i).unwrap();
     }
@@ -156,6 +156,13 @@ fn imports_shock_attachments_and_braced_uprights_in_shuffled_wheel_order() {
     for i in 0..4 {
         writeln!(truck, "{},{},32000,2000,0.2,0.2,1.1,i", 3 * i + 2, 3 * i).unwrap();
     }
+    let passive_record = "2,5,70,2000,1,4,1.05,i";
+    let passive_line = truck.lines().count() + 1;
+    writeln!(
+        truck,
+        "{passive_record}\n2,99,70,2000,1,4,1,i\n0,24,70,2000,1,4,1,i\n2,8,70,2000,1,4,1,l"
+    )
+    .unwrap();
     truck.push_str("meshwheels2\n");
     for (i, &(x, _)) in corners.iter().enumerate() {
         let (side, outer, inner) = if x > 0.0 {
@@ -173,8 +180,43 @@ fn imports_shock_attachments_and_braced_uprights_in_shuffled_wheel_order() {
         "submesh\ncab\n2,5,8,n\nflexbodies\n2,5,8,0,0,0,0,0,0,body.mesh\nforset 2,5,8,11\nend\n",
     );
     write_archive(&path, &truck);
-    let asset = load_vehicle(&path, "pack/fixture.truck").unwrap().vehicle;
+    let import = load_vehicle(&path, "pack/fixture.truck").unwrap();
+    for (line, message) in [
+        (passive_line + 1, "invalid or unsupported legacy shock"),
+        (
+            passive_line + 2,
+            "no matching wheel slider or pair of sprung nodes",
+        ),
+        (passive_line + 3, "invalid or unsupported legacy shock"),
+    ] {
+        assert!(import.warnings.iter().any(|warning| {
+            warning.message.contains(&format!("shocks line {line}:"))
+                && warning.message.contains(message)
+        }));
+    }
+    let asset = import.vehicle;
     let structure = asset.physics.structure.unwrap();
+    let [shock] = structure.passive_shocks.as_slice() else {
+        panic!("expected one passive chassis shock");
+    };
+    assert_eq!(shock.endpoints, [NodeId(2), NodeId(5)]);
+    assert_eq!(shock.source_line, passive_line);
+    assert_eq!(shock.stiffness_n_per_m, 70.0);
+    assert_eq!(shock.damping_ns_per_m, 2000.0);
+    assert_eq!(shock.travel_ratios, [1.0, 4.0]);
+    assert!((shock.free_length_m - asset.nodes[2].distance(asset.nodes[5]) * 1.05).abs() < 1e-6);
+    let node_mass = structure
+        .nodes
+        .iter()
+        .map(|node| node.mass_kg.unwrap())
+        .sum::<f32>();
+    let upright_mass = asset
+        .physics
+        .wheels
+        .iter()
+        .map(|wheel| wheel.upright_mass_kg.unwrap())
+        .sum::<f32>();
+    assert!((asset.physics.chassis.unwrap().mass_kg + upright_mass - node_mass).abs() < 1e-4);
     for (i, (wheel, &(x, z))) in asset.wheels.iter().zip(&corners).enumerate() {
         assert!(wheel.centre.abs_diff_eq(Vec3::new(x, 0.3, z), 1e-6));
         let attachment = asset.physics.wheels[i].attachment.unwrap();

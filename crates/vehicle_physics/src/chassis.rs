@@ -31,6 +31,17 @@ pub struct ChassisBeamSpec {
     pub material: Option<BeamDamageConfig>,
 }
 
+/// Passive axial spring and damper between two chassis nodes.
+#[derive(Debug, Clone, Copy)]
+pub struct ChassisAxialSpringSpec {
+    /// Indices into the chassis node array.
+    pub endpoints: [usize; 2],
+    /// Stiffness in N/m and damping in N·s/m.
+    pub coefficients: BeamCoefficients,
+    /// Stress-free length in metres, independent of the spawn geometry.
+    pub free_length_m: f64,
+}
+
 /// Axial force law in the chassis rest geometry.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ChassisBeamKind {
@@ -132,6 +143,7 @@ pub enum ChassisError {
     NoNodes,
     InvalidNode(usize),
     InvalidBeam(usize),
+    InvalidAxialSpring(usize),
     InvalidWall,
     InvalidCollisionNode(usize),
     InvalidCollisionPanel(usize),
@@ -152,6 +164,10 @@ impl fmt::Display for ChassisError {
             Self::InvalidBeam(index) => write!(
                 f,
                 "invalid endpoints, length, or coefficients at chassis beam {index}"
+            ),
+            Self::InvalidAxialSpring(index) => write!(
+                f,
+                "invalid endpoints, length, or coefficients at chassis axial spring {index}"
             ),
             Self::InvalidWall => {
                 f.write_str("the wall needs finite coordinates and positive width and height")
@@ -193,6 +209,7 @@ pub struct Chassis {
     initial: Vec<ChassisNode>,
     nodes: Vec<ChassisNode>,
     beams: Vec<Beam>,
+    structural_beams: usize,
     forces: Vec<DVec3>,
     next_nodes: Vec<ChassisNode>,
     next_damage: Vec<BeamDamage>,
@@ -202,6 +219,15 @@ pub struct Chassis {
 
 impl Chassis {
     pub fn new(nodes: Vec<ChassisNode>, specs: Vec<ChassisBeamSpec>) -> Result<Self, ChassisError> {
+        Self::new_with_axial_springs(nodes, specs, &[])
+    }
+
+    /// Add independent spring-damper links with authored free lengths.
+    pub fn new_with_axial_springs(
+        nodes: Vec<ChassisNode>,
+        specs: Vec<ChassisBeamSpec>,
+        springs: &[ChassisAxialSpringSpec],
+    ) -> Result<Self, ChassisError> {
         if nodes.is_empty() {
             return Err(ChassisError::NoNodes);
         }
@@ -214,16 +240,33 @@ impl Chassis {
                 return Err(ChassisError::InvalidNode(index));
             }
         }
-        let beams: Vec<_> = specs
+        let structural_beams = specs.len();
+        let links = specs
             .into_iter()
             .enumerate()
-            .map(|(index, spec)| {
+            .map(|(index, spec)| (spec, None, ChassisError::InvalidBeam(index)))
+            .chain(springs.iter().enumerate().map(|(index, spring)| {
+                (
+                    ChassisBeamSpec {
+                        endpoints: spring.endpoints,
+                        coefficients: spring.coefficients,
+                        kind: ChassisBeamKind::Bilateral,
+                        material: None,
+                    },
+                    Some(spring.free_length_m),
+                    ChassisError::InvalidAxialSpring(index),
+                )
+            }));
+        let beams: Vec<_> = links
+            .map(|(spec, free_length, invalid)| {
                 let [a, b] = spec.endpoints;
-                let invalid = ChassisError::InvalidBeam(index);
                 let a = nodes.get(a).ok_or(invalid)?;
                 let b = nodes.get(b).ok_or(invalid)?;
                 let length = a.position_m.distance(b.position_m);
-                let damage = BeamDamage::new(length).ok_or(invalid)?;
+                if !length.is_finite() || length <= 0.0 {
+                    return Err(invalid);
+                }
+                let damage = BeamDamage::new(free_length.unwrap_or(length)).ok_or(invalid)?;
                 let coefficients = spec.coefficients;
                 if [coefficients.stiffness, coefficients.damping]
                     .into_iter()
@@ -243,6 +286,7 @@ impl Chassis {
             implicit_beams: None,
             nodes,
             beams,
+            structural_beams,
         })
     }
 
@@ -253,7 +297,9 @@ impl Chassis {
 
     /// Beam material states in constructor order.
     pub fn beam_damage(&self) -> impl ExactSizeIterator<Item = BeamDamage> + '_ {
-        self.beams.iter().map(|beam| beam.damage)
+        self.beams[..self.structural_beams]
+            .iter()
+            .map(|beam| beam.damage)
     }
 
     /// Restore the initial geometry, launch velocities, and stress-free lengths.
@@ -526,4 +572,123 @@ fn checked_length(offset: DVec3, beam: usize) -> Result<f64, ChassisError> {
         return Err(ChassisError::NonFiniteStep);
     }
     Ok(length)
+}
+
+#[cfg(test)]
+mod axial_spring_tests {
+    use super::*;
+
+    fn nodes() -> Vec<ChassisNode> {
+        [DVec3::ZERO, DVec3::X]
+            .map(|position_m| ChassisNode {
+                mass_kg: 2.0,
+                position_m,
+                velocity_mps: DVec3::ZERO,
+            })
+            .to_vec()
+    }
+
+    const SPRING: ChassisAxialSpringSpec = ChassisAxialSpringSpec {
+        endpoints: [0, 1],
+        coefficients: BeamCoefficients {
+            stiffness: 40.0,
+            damping: 4.0,
+        },
+        free_length_m: 0.75,
+    };
+
+    #[test]
+    fn axial_spring_rejects_invalid_specs() {
+        for spring in [
+            ChassisAxialSpringSpec {
+                endpoints: [0, 0],
+                ..SPRING
+            },
+            ChassisAxialSpringSpec {
+                endpoints: [0, 2],
+                ..SPRING
+            },
+            ChassisAxialSpringSpec {
+                free_length_m: 0.0,
+                ..SPRING
+            },
+            ChassisAxialSpringSpec {
+                free_length_m: f64::NAN,
+                ..SPRING
+            },
+            ChassisAxialSpringSpec {
+                coefficients: BeamCoefficients {
+                    stiffness: 40.0,
+                    damping: -4.0,
+                },
+                ..SPRING
+            },
+        ] {
+            assert_eq!(
+                Chassis::new_with_axial_springs(nodes(), vec![], &[spring]).unwrap_err(),
+                ChassisError::InvalidAxialSpring(0),
+            );
+        }
+    }
+
+    #[test]
+    fn passive_spring_preloads_damps_and_resets() {
+        let dt = 0.01;
+        let modes = [
+            false,
+            #[cfg(feature = "avian")]
+            true,
+        ];
+        for implicit in modes {
+            let mut chassis = Chassis::new_with_axial_springs(nodes(), vec![], &[SPRING]).unwrap();
+            let advance = |chassis: &mut Chassis| {
+                #[cfg(feature = "avian")]
+                if implicit {
+                    chassis.stage_loaded_step(dt, DVec3::ZERO).unwrap();
+                    chassis
+                        .complete_loaded_step(dt, None, |_| Ok::<_, ChassisError>(()))
+                        .unwrap();
+                    return;
+                }
+                chassis.step(dt, None).unwrap();
+            };
+            #[cfg(feature = "avian")]
+            if implicit {
+                chassis.use_implicit_beams();
+            }
+            advance(&mut chassis);
+            let first_step = chassis.nodes().to_vec();
+            let impedance = if implicit {
+                4.0 * dt + 40.0 * dt * dt
+            } else {
+                0.0
+            };
+            let expected_speed = 10.0 * dt / (2.0 + 2.0 * impedance);
+            assert!(
+                first_step[0]
+                    .velocity_mps
+                    .abs_diff_eq(DVec3::X * expected_speed, 1e-12)
+            );
+            assert!(
+                first_step[1]
+                    .velocity_mps
+                    .abs_diff_eq(-first_step[0].velocity_mps, 1e-12)
+            );
+            assert_eq!(chassis.beam_damage().len(), 0);
+
+            for _ in 0..500 {
+                advance(&mut chassis);
+            }
+            let [a, b] = [chassis.nodes()[0], chassis.nodes()[1]];
+            let extension = a.position_m.distance(b.position_m) - SPRING.free_length_m;
+            let energy = a.velocity_mps.length_squared()
+                + b.velocity_mps.length_squared()
+                + 0.5 * SPRING.coefficients.stiffness * extension * extension;
+            assert!(energy < 1e-6);
+            chassis.reset();
+            assert_eq!(chassis.nodes(), nodes());
+            advance(&mut chassis);
+            assert_eq!(chassis.nodes(), first_step);
+        }
+    }
 }

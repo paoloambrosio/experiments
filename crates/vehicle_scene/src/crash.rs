@@ -115,8 +115,12 @@ impl DeformableSetup {
         manual_drive: bool,
     ) -> Result<Self, String> {
         let imported = assemble(asset, setup.wheel_visuals(), setup.specification())?;
-        let explicit_substeps =
-            crash_structure::substeps(&imported.structure, TICKS_PER_SECOND, MIN_SUBSTEPS)?;
+        let explicit_substeps = crash_structure::substeps(
+            &imported.structure,
+            &imported.axial_springs,
+            TICKS_PER_SECOND,
+            MIN_SUBSTEPS,
+        )?;
         let implicit_chassis_beams = manual_drive && explicit_substeps > MIN_SUBSTEPS;
         let substeps = if implicit_chassis_beams {
             MIN_SUBSTEPS
@@ -147,10 +151,11 @@ impl DeformableSetup {
         start: VehiclePose,
         configure: impl FnOnce(&mut App),
     ) -> Result<DeformableSession, String> {
-        let mut vehicle = PreparedDeformableVehicle::new(
+        let mut vehicle = PreparedDeformableVehicle::new_with_axial_springs(
             self.imported.specification,
             self.imported.structure,
             self.alignments,
+            self.imported.axial_springs,
         )
         .map_err(|error| error.to_string())?;
         if self.implicit_chassis_beams {

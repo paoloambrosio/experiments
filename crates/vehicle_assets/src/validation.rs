@@ -158,6 +158,21 @@ fn validate_structure(vehicle: &VehicleAsset, structure: &VehicleStructure) -> V
             })?;
         }
     }
+    for (index, shock) in structure.passive_shocks.iter().enumerate() {
+        let field = |name| format!("physics.structure.passive_shocks[{index}].{name}");
+        for node in shock.endpoints {
+            check_index(node.0, vehicle.nodes.len(), || field("endpoints"))?;
+        }
+        for (name, value) in [
+            ("stiffness_n_per_m", shock.stiffness_n_per_m),
+            ("damping_ns_per_m", shock.damping_ns_per_m),
+            ("contraction_ratio", shock.travel_ratios[0]),
+            ("extension_ratio", shock.travel_ratios[1]),
+        ] {
+            check_range(value, 0.0..=f32::MAX, || field(name))?;
+        }
+        check_dimension(shock.free_length_m, || field("free_length_m"))?;
+    }
     for (index, triangle) in structure.collision_triangles.iter().enumerate() {
         for (corner, node) in triangle.iter().enumerate() {
             check_index(node.0, vehicle.nodes.len(), || {

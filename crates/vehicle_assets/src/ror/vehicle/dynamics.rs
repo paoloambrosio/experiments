@@ -1,7 +1,7 @@
 use super::{Record, WheelRecord, number, resolve_nodes};
 use crate::{
-    ChassisPhysics, NodeId, StructuralBeamKind, VehicleAsset, VehiclePhysics, VehicleStructure,
-    VerticalSuspension, WheelAttachment,
+    ChassisPhysics, NodeId, StructuralBeamKind, StructuralShock, VehicleAsset, VehiclePhysics,
+    VehicleStructure, VerticalSuspension, WheelAttachment,
 };
 use bevy_math::Vec3;
 use std::collections::HashMap;
@@ -13,28 +13,37 @@ pub(super) fn convert(
     mut wheels: Vec<WheelRecord>,
     body_objects: &[usize],
     structure: &mut VehicleStructure,
-) -> VehiclePhysics {
+) -> (VehiclePhysics, Vec<String>) {
+    let mut warnings = Vec::new();
     let shocks: Vec<_> = records
         .iter()
         .copied()
         .filter(|record| record.section == "shocks")
-        .filter_map(|record| Shock::parse(record, nodes, &vehicle.nodes))
+        .filter_map(|record| match Shock::parse(record, nodes, &vehicle.nodes) {
+            Some(shock) => Some(shock),
+            None => {
+                warnings.push(record.describe("invalid or unsupported legacy shock"));
+                None
+            }
+        })
         .collect();
+    let mut wheel_shocks = vec![false; shocks.len()];
     let mut upright_nodes = Vec::with_capacity(wheels.len());
     for (wheel, geometry) in wheels.iter_mut().zip(&vehicle.wheels) {
         let [a, b] = wheel.axle_nodes.map(|id| vehicle.nodes[id.0]);
         let axle = b - a;
-        let mut matches = shocks.iter().filter(|shock| {
+        let mut matches = shocks.iter().enumerate().filter(|(_, shock)| {
             let lower = vehicle.nodes[shock.lower.0];
             let fraction = ((lower - a).dot(axle) / axle.length_squared()).clamp(0.0, 1.0);
-            lower.distance(a + fraction * axle) <= 0.25 * geometry.width
+            shock.stiffness > 0.0 && lower.distance(a + fraction * axle) <= 0.25 * geometry.width
         });
         let mut attached = wheel.axle_nodes.to_vec();
-        if let Some(shock) = matches.next()
+        if let Some((index, shock)) = matches.next()
             && matches.next().is_none()
         {
             wheel.physics.suspension = shock.suspension();
             if wheel.physics.suspension.is_some() {
+                wheel_shocks[index] = true;
                 wheel.physics.attachment = Some(WheelAttachment {
                     axle_nodes: wheel.axle_nodes,
                     upper_node: if shock.lower == shock.ends[0] {
@@ -94,6 +103,31 @@ pub(super) fn convert(
         )
     });
 
+    for (shock, used_by_wheel) in shocks.iter().zip(wheel_shocks) {
+        if used_by_wheel {
+            continue;
+        }
+        if shock.ends.iter().all(|id| {
+            let node = &structure.nodes[id.0];
+            node.mass_kg.is_some() && node.upright.is_none()
+        }) {
+            structure.passive_shocks.push(StructuralShock {
+                endpoints: shock.ends,
+                stiffness_n_per_m: shock.stiffness,
+                damping_ns_per_m: shock.damping,
+                free_length_m: shock.free,
+                travel_ratios: [shock.short, shock.long],
+                source_line: shock.record.line,
+            });
+        } else {
+            warnings.push(
+                shock
+                    .record
+                    .describe("shock has no matching wheel slider or pair of sprung nodes"),
+            );
+        }
+    }
+
     let driven = wheels
         .iter()
         .filter(|wheel| matches!(wheel.drive, Some(1 | 2)))
@@ -126,11 +160,14 @@ pub(super) fn convert(
             wheel.physics
         })
         .collect();
-    VehiclePhysics {
-        chassis,
-        wheels,
-        structure: None,
-    }
+    (
+        VehiclePhysics {
+            chassis,
+            wheels,
+            structure: None,
+        },
+        warnings,
+    )
 }
 
 fn include_braced_upright_nodes(
@@ -213,7 +250,7 @@ fn body_size(vehicle: &VehicleAsset, body_objects: &[usize]) -> Option<Vec3> {
 fn node_masses(
     records: &[Record<'_>],
     vehicle: &VehicleAsset,
-    shocks: &[Shock],
+    shocks: &[Shock<'_>],
 ) -> Option<Vec<f32>> {
     let globals = fields_in(records, "globals")?;
     let dry = number(globals.first()?).ok()?;
@@ -290,7 +327,8 @@ fn node_masses(
     masses.iter().all(|mass| mass.is_finite()).then_some(masses)
 }
 
-struct Shock {
+struct Shock<'a> {
+    record: Record<'a>,
     ends: [NodeId; 2],
     lower: NodeId,
     length: f32,
@@ -302,8 +340,8 @@ struct Shock {
     damping: f32,
 }
 
-impl Shock {
-    fn parse(record: Record<'_>, nodes: &HashMap<u32, NodeId>, points: &[Vec3]) -> Option<Self> {
+impl<'a> Shock<'a> {
+    fn parse(record: Record<'a>, nodes: &HashMap<u32, NodeId>, points: &[Vec3]) -> Option<Self> {
         let fields = record.fields();
         let [first, second, spring, damper, short, long, rest @ ..] = fields.as_slice() else {
             return None;
@@ -314,7 +352,7 @@ impl Shock {
         let vertical = (a.y - b.y).abs();
         let precompression = rest.first().map_or(Ok(1.0), |value| number(value)).ok()?;
         let flags = rest.get(1).copied().unwrap_or("");
-        if flags.chars().any(|flag| !matches!(flag, 'i' | 'm' | 'n')) {
+        if rest.len() > 2 || flags.chars().any(|flag| !matches!(flag, 'i' | 'm' | 'n')) {
             return None;
         }
         let stiffness = number(spring).ok()?;
@@ -323,7 +361,7 @@ impl Shock {
         let long = number(long).ok()?;
         if length <= 0.0
             || precompression <= 0.0
-            || stiffness <= 0.0
+            || stiffness < 0.0
             || damping < 0.0
             || short < 0.0
             || long < 0.0
@@ -335,14 +373,21 @@ impl Shock {
         } else {
             1.0
         };
+        let free = length * precompression;
+        let short = short * bound_scale;
+        let long = long * bound_scale;
+        if !free.is_finite() || free <= 0.0 || !short.is_finite() || !long.is_finite() {
+            return None;
+        }
         Some(Self {
+            record,
             ends,
             lower: if a.y < b.y { ends[0] } else { ends[1] },
             length,
             vertical,
-            free: length * precompression,
-            short: short * bound_scale,
-            long: long * bound_scale,
+            free,
+            short,
+            long,
             stiffness,
             damping,
         })
@@ -350,7 +395,7 @@ impl Shock {
 
     fn suspension(&self) -> Option<VerticalSuspension> {
         let ratio = self.vertical / self.length;
-        if ratio < 0.1 {
+        if ratio < 0.1 || self.stiffness <= 0.0 {
             return None;
         }
         // First-order projection about the authored pose. Shock displacement is
@@ -430,7 +475,7 @@ mod tests {
             nodes: vec![Default::default(); vehicle.nodes.len()],
             ..Default::default()
         };
-        let physics = convert(
+        let (physics, warnings) = convert(
             &records,
             &vehicle,
             &nodes,
@@ -438,6 +483,7 @@ mod tests {
             &[0],
             &mut structure,
         );
+        assert!(warnings.is_empty());
         assert_eq!(
             structure
                 .nodes

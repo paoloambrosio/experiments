@@ -5,6 +5,10 @@ use bevy::{math::DVec3, prelude::*};
 use vehicle_assets::ror::reference;
 use vehicle_physics::{
     avian_tyre::{AvianTyre, TyreSubstepComplete},
+    chassis::{
+        BeamCoefficients, Chassis, ChassisAxialSpringSpec, ChassisBeamKind, ChassisBeamSpec,
+        ChassisNode,
+    },
     deformable_vehicle::DeformableBody,
     static_collision::StaticReaction,
 };
@@ -26,6 +30,7 @@ const THROTTLE: DriverInput = DriverInput {
 };
 
 pub(crate) fn report() -> Result<(), Box<dyn Error>> {
+    passive_shock_settling()?;
     let terrain = reference::terrain()?;
     dense_idle::run(&terrain)?;
     let vehicle = reference::vehicle()?;
@@ -86,6 +91,81 @@ pub(crate) fn report() -> Result<(), Box<dyn Error>> {
     }
     println!("Reset restored the start and matched a fresh one-second drive");
     crate::crash_report::run(&drive, asset, "wall")?;
+    Ok(())
+}
+
+fn passive_shock_settling() -> Result<(), Box<dyn Error>> {
+    let mount = [DVec3::ZERO, 0.4 * DVec3::Y, 0.6 * DVec3::Z];
+    // The panel starts 50 mm from equilibrium, with its triangle undeformed.
+    let nodes: Vec<_> = mount
+        .into_iter()
+        .chain(mount.map(|p| p + 0.55 * DVec3::X))
+        .enumerate()
+        .map(|(i, position_m)| ChassisNode {
+            position_m,
+            velocity_mps: DVec3::ZERO,
+            mass_kg: if i < 3 { 8.0 } else { 2.0 },
+        })
+        .collect();
+    let beams: Vec<_> = [0, 3]
+        .into_iter()
+        .flat_map(|offset| {
+            [[0, 1], [1, 2], [2, 0]].map(|edge| ChassisBeamSpec {
+                endpoints: edge.map(|i| i + offset),
+                coefficients: BeamCoefficients {
+                    stiffness: 20_000.0,
+                    damping: 0.0,
+                },
+                kind: ChassisBeamKind::Bilateral,
+                material: None,
+            })
+        })
+        .collect();
+    let run = |damping| -> Result<f64, Box<dyn Error>> {
+        let springs = [0, 1, 2].map(|i| ChassisAxialSpringSpec {
+            endpoints: [i, i + 3],
+            coefficients: BeamCoefficients {
+                stiffness: 60.0,
+                damping,
+            },
+            free_length_m: 0.50,
+        });
+        let mut chassis = Chassis::new_with_axial_springs(nodes.clone(), beams.clone(), &springs)?;
+        let sample = |chassis: &mut Chassis| -> Result<f64, Box<dyn Error>> {
+            const RATE: u32 = 64 * TICKS_PER_SECOND;
+            let mut squared_speed = 0.0;
+            for step in 0..3 * RATE {
+                chassis.step(1.0 / f64::from(RATE), None)?;
+                if step >= 2 * RATE {
+                    let (mount, panel) = chassis.nodes().split_at(3);
+                    squared_speed += mount
+                        .iter()
+                        .zip(panel)
+                        .map(|(a, b)| (b.velocity_mps - a.velocity_mps).length_squared())
+                        .sum::<f64>();
+                }
+            }
+            Ok((squared_speed / f64::from(3 * RATE)).sqrt())
+        };
+        let first = sample(&mut chassis)?;
+        let final_nodes = chassis.nodes().to_vec();
+        chassis.reset();
+        if chassis.nodes() != nodes
+            || sample(&mut chassis)? != first
+            || chassis.nodes() != final_nodes
+        {
+            return Err("passive shock reset did not repeat the panel motion".into());
+        }
+        Ok(first)
+    };
+    let control = run(0.0)?;
+    let damped = run(8.0)?;
+    println!(
+        "Passive shock settling | final-second panel RMS speed {control:.6} m/s without damping, {damped:.6} m/s with damping"
+    );
+    if !(control.is_finite() && control > 0.0 && damped <= 0.5 * control) {
+        return Err("passive shock did not halve the panel's final-second RMS speed".into());
+    }
     Ok(())
 }
 

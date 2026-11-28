@@ -130,11 +130,26 @@ pub struct VehicleStructure {
     /// One entry per `VehicleAsset::edges` pair, in the same order.
     /// A `None` slot preserves the edge geometry when its physics is unavailable.
     pub beams: Vec<Option<StructuralBeam>>,
+    /// Passive shocks between sprung nodes, in source order.
+    pub passive_shocks: Vec<StructuralShock>,
     /// Collision panels indexed by their nodes, in authored winding order.
     pub collision_triangles: Vec<[NodeId; 3]>,
     /// Explicitly authored nodes for contact with other vehicles' panels.
     pub contact_nodes: Vec<NodeId>,
     pub deformable_meshes: Vec<DeformableMeshBinding>,
+}
+
+/// A legacy RoR shock with an axial spring and damper.
+#[derive(Clone, Copy, Debug)]
+pub struct StructuralShock {
+    pub endpoints: [NodeId; 2],
+    pub stiffness_n_per_m: f32,
+    pub damping_ns_per_m: f32,
+    pub free_length_m: f32,
+    /// Authored contraction and extension allowances, normalized by spawn length.
+    pub travel_ratios: [f32; 2],
+    /// One-based source line in the truck definition.
+    pub source_line: usize,
 }
 
 #[derive(Clone, Copy, Debug, Default)]

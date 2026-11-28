@@ -2,7 +2,9 @@ use bevy::math::DVec3;
 use vehicle_assets::{NodeId, StructuralBeamKind, VehicleAsset, WheelPhysics};
 use vehicle_physics::{
     beam_damage::BeamDamageConfig,
-    chassis::{BeamCoefficients, ChassisBeamKind, ChassisBeamSpec, ChassisNode},
+    chassis::{
+        BeamCoefficients, ChassisAxialSpringSpec, ChassisBeamKind, ChassisBeamSpec, ChassisNode,
+    },
     deformable_vehicle::{StructureSpec, SuspensionMount},
     static_collision::ContactFeature,
     vehicle_assembly::{VehicleSpec, WHEEL_NAMES},
@@ -51,6 +53,7 @@ pub struct ImportedStructure {
     pub source: SourceIndices,
     pub counts: ConversionCounts,
     pub mounts: [[usize; 3]; 4],
+    pub axial_springs: Vec<ChassisAxialSpringSpec>,
 }
 
 pub fn assemble(
@@ -239,6 +242,26 @@ pub fn assemble(
         .filter_map(chassis_node)
         .collect();
     counts.upright_contact_nodes = authored.contact_nodes.len() - collision_nodes.len();
+    let axial_springs = authored
+        .passive_shocks
+        .iter()
+        .map(|shock| {
+            let [Some(a), Some(b)] = shock.endpoints.map(chassis_node) else {
+                return Err(format!(
+                    "shock on line {} does not join two sprung nodes",
+                    shock.source_line
+                ));
+            };
+            Ok(ChassisAxialSpringSpec {
+                endpoints: [a, b],
+                coefficients: BeamCoefficients {
+                    stiffness: f64::from(shock.stiffness_n_per_m),
+                    damping: f64::from(shock.damping_ns_per_m),
+                },
+                free_length_m: f64::from(shock.free_length_m),
+            })
+        })
+        .collect::<Result<_, _>>()?;
     if beams.is_empty() || collision_panels.is_empty() {
         return Err("the imported structure needs sprung beams and body collision panels".into());
     }
@@ -254,6 +277,7 @@ pub fn assemble(
         source,
         counts,
         mounts: mount_sources,
+        axial_springs,
     })
 }
 
@@ -296,14 +320,24 @@ fn mount_nodes(
 /// Use a padded explicit spring/damper stability bound for the imported graph.
 pub(super) fn substeps(
     structure: &StructureSpec,
+    springs: &[ChassisAxialSpringSpec],
     ticks_per_second: u32,
     minimum: u32,
 ) -> Result<u32, String> {
     let mut sums = vec![[0.0; 2]; structure.nodes.len()];
-    for beam in &structure.beams {
-        for i in beam.endpoints {
-            sums[i][0] += beam.coefficients.stiffness;
-            sums[i][1] += beam.coefficients.damping;
+    for (endpoints, coefficients) in structure
+        .beams
+        .iter()
+        .map(|beam| (beam.endpoints, beam.coefficients))
+        .chain(
+            springs
+                .iter()
+                .map(|spring| (spring.endpoints, spring.coefficients)),
+        )
+    {
+        for i in endpoints {
+            sums[i][0] += coefficients.stiffness;
+            sums[i][1] += coefficients.damping;
         }
     }
     let [stiffness, damping] = sums

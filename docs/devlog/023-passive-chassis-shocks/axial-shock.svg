@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 620 180" role="img" aria-labelledby="title">
+  <title id="title">Axial spring and damper between two chassis nodes</title>
+  <defs>
+    <marker id="arrow" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
+      <path d="M0 0 7 3.5 0 7Z" fill="#a13e28"/>
+    </marker>
+  </defs>
+  <rect width="620" height="180" rx="8" fill="#f3f6fa"/>
+  <g fill="none" stroke="#23435b" stroke-width="3" stroke-linejoin="round">
+    <path d="M100 89H146V63H218L233 50 253 76 273 50 293 76 313 50 333 76 353 50 368 63H474V89H520"/>
+    <path d="M146 89V117H292M292 103V131M274 100H337V134H274M337 117H474V89"/>
+  </g>
+  <g fill="#23435b">
+    <circle cx="100" cy="89" r="8"/><circle cx="520" cy="89" r="8"/>
+  </g>
+  <g fill="#23435b" font-family="sans-serif" font-size="16" text-anchor="middle">
+    <text x="100" y="69">Node A</text><text x="520" y="69">Node B</text>
+    <text x="310" y="35">Spring</text><text x="310" y="157">Damper</text>
+  </g>
+  <g stroke="#a13e28" stroke-width="3" marker-end="url(#arrow)">
+    <path d="M100 146H175"/><path d="M520 146H445"/>
+  </g>
+</svg>

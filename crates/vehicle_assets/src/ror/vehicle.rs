@@ -351,7 +351,7 @@ fn import(mut archive: Archive, entry: String) -> Import<VehicleImport> {
     structure.deformable_meshes.retain(|binding| {
         !binding.influence_nodes.is_empty() && !vertex_overrides.contains(&binding.object)
     });
-    vehicle.physics = dynamics::convert(
+    let (physics, shock_warnings) = dynamics::convert(
         &records,
         &vehicle,
         &nodes,
@@ -359,7 +359,12 @@ fn import(mut archive: Archive, entry: String) -> Import<VehicleImport> {
         &body_objects,
         &mut structure,
     );
+    vehicle.physics = physics;
+    for detail in shock_warnings {
+        warn(&mut warnings, &entry, detail);
+    }
     if structure.beams.iter().any(Option::is_some)
+        || !structure.passive_shocks.is_empty()
         || !structure.collision_triangles.is_empty()
         || !structure.contact_nodes.is_empty()
         || !structure.deformable_meshes.is_empty()

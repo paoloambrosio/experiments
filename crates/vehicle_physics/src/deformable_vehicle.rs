@@ -23,7 +23,10 @@ use crate::{
         CornerError, RigidSuspensionApplied, Suspension, WheelControl, WheelCorner, wheel_impulse,
     },
     avian_tyre::{AvianTyre, TyreSubstepComplete, TyreWrenchApplied, rim_motion},
-    chassis::{Chassis, ChassisBeamSpec, ChassisCollision, ChassisError, ChassisNode},
+    chassis::{
+        Chassis, ChassisAxialSpringSpec, ChassisBeamSpec, ChassisCollision, ChassisError,
+        ChassisNode,
+    },
     elastic_tyre::{ElasticTyre, ElasticTyreError},
     mounted_tyre::{MountedTyre, RimMotion, RimObstacleSweep},
     static_collision::{StaticCollisionMesh, StaticReaction},
@@ -94,6 +97,7 @@ pub struct MountReaction {
 /// Reusable, validated rest state. Respawn from this value to reset the full assembly.
 pub struct PreparedDeformableVehicle {
     structure: StructureSpec,
+    axial_springs: Vec<ChassisAxialSpringSpec>,
     implicit_chassis_beams: bool,
     mounts: [Mount; 4],
     vehicle: VehicleSpec,
@@ -116,10 +120,24 @@ impl PreparedDeformableVehicle {
         structure: StructureSpec,
         alignments: [WheelAlignment; 4],
     ) -> Result<Self, DeformableError> {
+        Self::new_with_axial_springs(vehicle, structure, alignments, Vec::new())
+    }
+
+    /// Prepare the assembly with passive axial springs between sprung nodes.
+    pub fn new_with_axial_springs(
+        vehicle: VehicleSpec,
+        structure: StructureSpec,
+        alignments: [WheelAlignment; 4],
+        axial_springs: Vec<ChassisAxialSpringSpec>,
+    ) -> Result<Self, DeformableError> {
         let geometry = vehicle
             .validated_geometry()
             .map_err(|e| DeformableError::Assembly(e.to_string()))?;
-        let chassis = Chassis::new(structure.nodes.clone(), structure.beams.clone())?;
+        let chassis = Chassis::new_with_axial_springs(
+            structure.nodes.clone(),
+            structure.beams.clone(),
+            &axial_springs,
+        )?;
         ChassisCollision::new(
             &chassis,
             structure.collision_nodes.clone(),
@@ -157,6 +175,7 @@ impl PreparedDeformableVehicle {
         );
         Ok(Self {
             structure,
+            axial_springs,
             implicit_chassis_beams: false,
             vehicle,
             alignments,
@@ -225,7 +244,11 @@ impl PreparedDeformableVehicle {
                 ..node
             })
             .collect();
-        let mut chassis = Chassis::new(nodes, self.structure.beams.clone())?;
+        let mut chassis = Chassis::new_with_axial_springs(
+            nodes,
+            self.structure.beams.clone(),
+            &self.axial_springs,
+        )?;
         if self.implicit_chassis_beams {
             chassis.use_implicit_beams();
         }

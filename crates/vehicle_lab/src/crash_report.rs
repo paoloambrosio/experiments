@@ -31,6 +31,7 @@ pub(crate) fn run(setup: &DriveSetup, asset: &VehicleAsset, target: &str) -> Res
         source,
         counts,
         mounts,
+        ..
     } = &crash.vehicle.imported;
     let rate = crash.vehicle.substeps * TICKS_PER_SECOND;
     println!(
@@ -679,7 +680,22 @@ mod tests {
 
     #[test]
     fn imported_structure_maps_shuffled_uprights_and_excludes_the_wall_from_control() {
-        let vehicle = reference::vehicle().unwrap();
+        let mut vehicle = reference::vehicle().unwrap();
+        vehicle
+            .vehicle
+            .physics
+            .structure
+            .as_mut()
+            .unwrap()
+            .passive_shocks
+            .push(vehicle_assets::StructuralShock {
+                endpoints: [vehicle_assets::NodeId(17), vehicle_assets::NodeId(23)],
+                stiffness_n_per_m: 70.0,
+                damping_ns_per_m: 2000.0,
+                free_length_m: 1.4,
+                travel_ratios: [1.0, 4.0],
+                source_line: 1,
+            });
         let terrain = reference::terrain().unwrap();
         let setup = DriveSetup::new(&terrain, &vehicle, AlignmentMode::Authored).unwrap();
         assert_eq!(setup.wheel_visuals().map(|(i, _)| i), [1, 3, 2, 0]);
@@ -690,6 +706,13 @@ mod tests {
         )
         .unwrap();
         assert_eq!(assembly.mounts.map(|nodes| nodes[0]), [17, 23, 20, 14]);
+        let [shock] = assembly.axial_springs.as_slice() else {
+            panic!("expected one chassis spring");
+        };
+        assert_eq!(shock.endpoints.map(|i| assembly.source.nodes[i]), [17, 23]);
+        assert_eq!(shock.coefficients.stiffness, 70.0);
+        assert_eq!(shock.coefficients.damping, 2000.0);
+        assert_eq!(shock.free_length_m, f64::from(1.4_f32));
         assert_eq!(assembly.counts.upright_internal, [1; 4]);
         assert_eq!(assembly.counts.suspension_links, [1; 4]);
         assert!(
