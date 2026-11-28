@@ -162,7 +162,7 @@ pub(crate) fn run(
     let entry = &vehicle.entry;
     let terrain_name = &terrain.terrain.name;
     let benchmark = matches!(mode, DriveMode::Benchmark);
-    let fixed_time = Time::<Fixed>::from_hz(f64::from(TICKS_PER_SECOND));
+    let fixed_time = Time::<Fixed>::from_hz(f64::from(drive.physics.tick_hz));
     if !benchmark {
         // A slow physics tick must not lead to a long chain of catch-up
         // ticks before the app can read input and render again.
@@ -183,7 +183,7 @@ pub(crate) fn run(
             println!("Window benchmark | 2 s warm-up, 10 s driving, then a frontal strike");
             vehicle
         } else {
-            DeformableSetup::new(&drive, &vehicle.vehicle, "wall")?
+            DeformableSetup::for_drive(&drive, &vehicle.vehicle)?
         };
         let substeps = deformable.substeps;
         let (session, skin) = start_deformable(&drive, &vehicle.vehicle, deformable)?;
@@ -272,7 +272,7 @@ fn start_configured(
         Err(error) => eprintln!("Using a rigid chassis for {entry}: {error}"),
     }
     println!("Chassis: rigid with deformable tyres");
-    drive.print_setup(entry, terrain_name, DriveSession::SUBSTEPS);
+    drive.print_setup(entry, terrain_name, drive.physics.substeps);
     Ok((InteractiveDrive::Rigid(DriveSession::new(drive)?), None))
 }
 
@@ -431,7 +431,10 @@ fn advance(
                     ..default()
                 }
             } else {
-                if matches!(tick, 120 | 250 | 310) {
+                if [120, 250, 310]
+                    .map(|t| t * TICKS_PER_SECOND / 60)
+                    .contains(&tick)
+                {
                     bench.timings.input_sample = Some(start);
                 }
                 benchmark_input(tick)

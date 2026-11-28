@@ -37,6 +37,16 @@ On Windows with an AMD Ryzen 7 5800X3D and the release build, ordinary driving c
 
 Copy `config.example.toml` to `config.toml` and set `terrain` and `vehicle` under `[assets]` to your Rigs of Rods ZIPs. Relative paths are resolved from the TOML file’s directory. Use single-quoted paths for Windows backslashes. Git ignores the workspace’s `config.toml`.
 
+Driving defaults to 120 physics ticks/s and 32 solver substeps per tick (3,840 substeps/s). Configure the clock independently of the asset paths:
+
+```toml
+[physics]
+tick_hz = 120
+substeps = 32
+```
+
+Both values must be positive integers. `--physics-hz 120 --substeps 32` overrides the TOML values and also works when driving the bundled car without a config. The session clock, input smoothing, and window fixed update use the selected tick rate. Tyre preparation validates the resulting solver rate. Scripted benchmarks and crash replays use project defaults; explicit crash simulations can increase substeps for structural stability. Historical tyre experiments retain their documented clocks.
+
 ```sh
 cargo run --locked --release -p vehicle_drive -- --drive --config config.toml
 cargo run --locked --release -p vehicle_drive -- --view-vehicle --config config.toml
@@ -75,7 +85,7 @@ The viewer records a two-second frontal strike against the bundled wall at a lau
 | Control | Action |
 | --- | --- |
 | **Space** | Play at recorded speed or pause |
-| **Left / Right** | Pause and step one 60 Hz frame backward / forward |
+| **Left / Right** | Pause and step one 120 Hz frame backward / forward |
 | **R** | Return to the original shape at frame zero and pause, keeping the camera angle and zoom |
 | Right mouse button + drag | Orbit around the car |
 | Scroll wheel | Zoom |

@@ -20,8 +20,36 @@ use vehicle_physics::{
 
 use crate::placement::{self, CollisionGeometry};
 
-pub const TICKS_PER_SECOND: u32 = 60;
-const SUBSTEPS: u32 = 64;
+pub const TICKS_PER_SECOND: u32 = 120;
+pub const SUBSTEPS: u32 = 32;
+
+/// Driving clock in ticks per second and solver substeps per tick.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PhysicsSettings {
+    pub tick_hz: u32,
+    pub substeps: u32,
+}
+
+impl Default for PhysicsSettings {
+    fn default() -> Self {
+        Self {
+            tick_hz: TICKS_PER_SECOND,
+            substeps: SUBSTEPS,
+        }
+    }
+}
+
+impl PhysicsSettings {
+    pub fn validate(self) -> Result<Self, String> {
+        if self.tick_hz == 0 || self.substeps == 0 {
+            return Err("physics tick_hz and substeps must be positive integers".into());
+        }
+        self.tick_hz
+            .checked_mul(self.substeps)
+            .ok_or("physics tick_hz * substeps exceeds u32 range")?;
+        Ok(self)
+    }
+}
 const SPAWN_CLEARANCE_M: f32 = 0.010;
 const TYRE_MASS_FRACTION: f64 = 0.22;
 const TYRE_GAUGE_PRESSURE_PA: f64 = 150_000.0;
@@ -51,6 +79,7 @@ struct WheelInput {
 }
 
 pub struct DriveSetup {
+    pub physics: PhysicsSettings,
     specification: VehicleSpec,
     wheels: [WheelInput; 4],
     prepared: PreparedVehicle,
@@ -65,6 +94,16 @@ impl DriveSetup {
         vehicle: &VehicleImport,
         alignment: AlignmentMode,
     ) -> Result<Self, String> {
+        Self::with_physics(terrain, vehicle, alignment, PhysicsSettings::default())
+    }
+
+    pub fn with_physics(
+        terrain: &TerrainImport,
+        vehicle: &VehicleImport,
+        alignment: AlignmentMode,
+        physics: PhysicsSettings,
+    ) -> Result<Self, String> {
+        let physics = physics.validate()?;
         let asset = &vehicle.vehicle;
         let chassis = asset.physics.chassis.ok_or_else(|| {
             format!("{}: missing rigid chassis properties from the authored nodes, beams, globals, and body mesh", vehicle.entry)
@@ -80,7 +119,7 @@ impl DriveSetup {
             wheels: wheels.map(|wheel| Some(wheel.spec)),
         };
         let prepared = specification
-            .prepare(TICKS_PER_SECOND * SUBSTEPS)
+            .prepare(physics.tick_hz * physics.substeps)
             .map_err(|error| format!("cannot prepare physics for {}: {error}", vehicle.entry))?
             .with_wheel_alignments(wheels.map(|wheel| wheel.alignment));
         if prepared
@@ -104,6 +143,7 @@ impl DriveSetup {
         )
         .map_err(|error| format!("{} terrain start: {error}", terrain.terrain.name))?;
         Ok(Self {
+            physics,
             specification,
             wheels,
             prepared,
@@ -229,8 +269,9 @@ impl DriveSetup {
             "Reference tyre material: {} segments, ambient {:.0} Pa, mass in kg and spring/damper coefficients in N/m and N·s/m. Beams {:?}, reinforcement {:?}",
             tyre.geometry.segments, tyre.ambient_pressure_pa, tyre.material, tyre.reinforcement
         );
+        let tick_hz = self.physics.tick_hz;
         println!(
-            "Solver: {TICKS_PER_SECOND} ticks/s, {substeps} substeps per tick, gravity {G} m/s², initial tread clearance {SPAWN_CLEARANCE_M} m"
+            "Solver: {tick_hz} ticks/s, {substeps} substeps per tick, gravity {G} m/s², initial tread clearance {SPAWN_CLEARANCE_M} m"
         );
         println!(
             "Derived spawn: {:?} m, {} collision triangles from imported terrain",
@@ -391,6 +432,7 @@ pub const BENCHMARK_TICKS: u32 = 10 * TICKS_PER_SECOND;
 
 /// Repeatable level-track driving sequence shared by the lab and window benchmark.
 pub fn benchmark_input(tick: u32) -> DriverInput {
+    let tick = u64::from(tick) * 60 / u64::from(TICKS_PER_SECOND);
     match tick {
         0..=119 => DriverInput::default(),
         120..=249 => DriverInput {
@@ -417,6 +459,7 @@ pub struct DriveSession {
 }
 
 pub(crate) struct DriverControls {
+    tick_hz: u32,
     commands: DriverInput,
     drive_nm: [f32; 4],
     brake_nm: [f32; 4],
@@ -425,6 +468,7 @@ pub(crate) struct DriverControls {
 impl DriverControls {
     pub(crate) fn new(setup: &DriveSetup) -> Self {
         Self {
+            tick_hz: setup.physics.tick_hz,
             commands: DriverInput::default(),
             drive_nm: setup.wheels.map(|wheel| wheel.drive_nm),
             brake_nm: setup.wheels.map(|wheel| wheel.brake_nm),
@@ -441,7 +485,7 @@ impl DriverControls {
         geometry: VehicleGeometry,
     ) -> [WheelControl; 4] {
         let approach = |old: f32, target: f32, per_second: f32| {
-            let step = per_second / TICKS_PER_SECOND as f32;
+            let step = per_second / self.tick_hz as f32;
             old + (target - old).clamp(-step, step)
         };
         self.commands.throttle = approach(self.commands.throttle, input.throttle, 2.0);
@@ -464,6 +508,20 @@ impl DriverControls {
 }
 
 pub fn physics_app(substeps: u32, configure: impl FnOnce(&mut App)) -> App {
+    physics_app_with_settings(
+        PhysicsSettings {
+            substeps,
+            ..Default::default()
+        },
+        configure,
+    )
+}
+
+pub fn physics_app_with_settings(
+    settings: PhysicsSettings,
+    configure: impl FnOnce(&mut App),
+) -> App {
+    let settings = settings.validate().expect("valid physics settings");
     let mut app = App::new();
     app.add_plugins((
         MinimalPlugins,
@@ -473,10 +531,10 @@ pub fn physics_app(substeps: u32, configure: impl FnOnce(&mut App)) -> App {
         AvianSuspensionPlugin,
     ))
     .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_secs_f64(
-        1.0 / f64::from(TICKS_PER_SECOND),
+        1.0 / f64::from(settings.tick_hz),
     )))
-    .insert_resource(Time::<Fixed>::from_hz(f64::from(TICKS_PER_SECOND)))
-    .insert_resource(SubstepCount(substeps))
+    .insert_resource(Time::<Fixed>::from_hz(f64::from(settings.tick_hz)))
+    .insert_resource(SubstepCount(settings.substeps))
     .insert_resource(Gravity(Vec3::NEG_Y * G as f32));
     configure(&mut app);
     app.finish();
@@ -489,7 +547,7 @@ impl DriveSession {
     pub const SUBSTEPS: u32 = SUBSTEPS;
 
     pub fn new(setup: DriveSetup) -> Result<Self, String> {
-        let mut app = physics_app(SUBSTEPS, |_| {});
+        let mut app = physics_app_with_settings(setup.physics, |_| {});
         let car = setup
             .prepared
             .spawn(app.world_mut(), setup.start, &setup.road)
@@ -599,6 +657,76 @@ impl DriveSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn configured_clock_drives_sessions_and_control_smoothing() {
+        let terrain = vehicle_assets::ror::reference::terrain().unwrap();
+        let vehicle = vehicle_assets::ror::reference::vehicle().unwrap();
+        assert_eq!(
+            PhysicsSettings::default(),
+            PhysicsSettings {
+                tick_hz: 120,
+                substeps: 32
+            }
+        );
+        let mut commands = Vec::new();
+        for physics in [
+            PhysicsSettings::default(),
+            PhysicsSettings {
+                tick_hz: 60,
+                substeps: 64,
+            },
+        ] {
+            let setup =
+                DriveSetup::with_physics(&terrain, &vehicle, AlignmentMode::Authored, physics)
+                    .unwrap();
+            let deformable =
+                crate::crash::DeformableSetup::for_drive(&setup, &vehicle.vehicle).unwrap();
+            assert_eq!(deformable.tick_hz, physics.tick_hz);
+            assert_eq!(deformable.substeps, physics.substeps);
+            let mut controls = DriverControls::new(&setup);
+            for _ in 0..physics.tick_hz / 4 {
+                controls.advance(
+                    DriverInput {
+                        throttle: 1.0,
+                        brake: 0.0,
+                        steer: 1.0,
+                    },
+                    setup.prepared.geometry(),
+                );
+            }
+            commands.push(controls.commands);
+            let mut session = DriveSession::new(setup).unwrap();
+            assert!(
+                (session
+                    .app
+                    .world()
+                    .resource::<Time<Fixed>>()
+                    .timestep()
+                    .as_secs_f64()
+                    - 1.0 / f64::from(physics.tick_hz))
+                .abs()
+                    < 1e-9
+            );
+            assert_eq!(
+                session.app.world().resource::<SubstepCount>().0,
+                physics.substeps
+            );
+            session.step(DriverInput::default()).unwrap();
+            assert!(
+                (session
+                    .app
+                    .world()
+                    .resource::<Time<Fixed>>()
+                    .delta_secs_f64()
+                    - 1.0 / f64::from(physics.tick_hz))
+                .abs()
+                    < 1e-9
+            );
+        }
+        assert!((commands[0].throttle - commands[1].throttle).abs() < 1e-6);
+        assert!((commands[0].steer - commands[1].steer).abs() < 1e-6);
+    }
     use vehicle_assets::{
         ChassisPhysics, Heightfield, MeshAppearance, MeshId, MeshInstance, TerrainAsset,
         TriangleMesh, VehicleAsset, VehiclePhysics, VerticalSuspension,

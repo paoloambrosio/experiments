@@ -7,3 +7,8 @@ vehicle = 'crates/vehicle_assets/reference/car.zip'
 # Use the full definition name inside each ZIP, including any directories.
 terrain_entry = 'track.terrn2'
 vehicle_entry = 'car.truck'
+
+# Driving clock. CLI --physics-hz and --substeps override these values.
+[physics]
+tick_hz = 120
+substeps = 32

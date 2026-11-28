@@ -8,13 +8,27 @@ use std::{collections::BTreeMap, path::PathBuf, process::ExitCode};
 use clap::{Arg, ArgAction, Command, value_parser};
 use vehicle_assets::ror::{ImportWarning, TerrainImport, VehicleImport, reference};
 use vehicle_scene::{
-    drive::{AlignmentMode, DriveSetup},
+    drive::{AlignmentMode, DriveSetup, PhysicsSettings},
     placement,
 };
 
 fn main() -> ExitCode {
     let args = Command::new("vehicle_drive")
         .about("Drive or inspect the bundled reference assets or configured Rigs of Rods archives")
+        .arg(
+            Arg::new("physics-hz")
+                .long("physics-hz")
+                .value_parser(value_parser!(u32).range(1..))
+                .conflicts_with_all(["benchmark", "crash-replay", "view-terrain", "view-vehicle"])
+                .help("Physics ticks per second (overrides config; default 120)"),
+        )
+        .arg(
+            Arg::new("substeps")
+                .long("substeps")
+                .value_parser(value_parser!(u32).range(1..))
+                .conflicts_with_all(["benchmark", "crash-replay", "view-terrain", "view-vehicle"])
+                .help("Solver substeps per tick (overrides config; default 32)"),
+        )
         .arg(
             Arg::new("config")
                 .long("config")
@@ -64,6 +78,8 @@ fn main() -> ExitCode {
         args.get_flag("view-vehicle"),
         args.get_flag("crash-replay"),
         args.get_flag("benchmark"),
+        args.get_one::<u32>("physics-hz").copied(),
+        args.get_one::<u32>("substeps").copied(),
     ) {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::FAILURE,
@@ -80,8 +96,20 @@ fn run(
     view_vehicle: bool,
     crash_replay: bool,
     benchmark: bool,
+    physics_hz: Option<u32>,
+    substeps: Option<u32>,
 ) -> Result<bool, String> {
     let config = config_path.map(config::Config::read).transpose()?;
+    let mut physics = config
+        .as_ref()
+        .map_or_else(PhysicsSettings::default, |config| config.physics);
+    if let Some(hz) = physics_hz {
+        physics.tick_hz = hz;
+    }
+    if let Some(count) = substeps {
+        physics.substeps = count;
+    }
+    let physics = physics.validate()?;
     let terrain = match &config {
         Some(config) => config.terrain()?,
         None => reference::terrain().map_err(|error| error.to_string())?,
@@ -108,7 +136,7 @@ fn run(
         return Ok(view::run(view::Scene { terrain, vehicle }));
     }
 
-    let setup = DriveSetup::new(&terrain, &vehicle, AlignmentMode::Authored)?;
+    let setup = DriveSetup::with_physics(&terrain, &vehicle, AlignmentMode::Authored, physics)?;
     if crash_replay {
         return crash_replay::run(setup, terrain, vehicle);
     }

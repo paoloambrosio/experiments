@@ -24,7 +24,24 @@ fn help_lists_the_human_driving_modes_without_requiring_a_config() {
         assert!(help.contains(mode), "{help}");
     }
     assert!(help.contains("--config"));
+    assert!(help.contains("--physics-hz"));
+    assert!(help.contains("--substeps"));
     assert!(!help.contains("-report"));
+}
+
+#[test]
+fn invalid_physics_clock_is_rejected_before_opening_a_window() {
+    for args in [
+        &["--physics-hz", "0"][..],
+        &["--substeps", "0"],
+        &["--physics-hz", "-1"],
+        &["--substeps", "1.5"],
+    ] {
+        assert_eq!(command(args).status.code(), Some(2), "{args:?}");
+    }
+    let output = command(&["--physics-hz", "4294967295", "--substeps", "2"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("exceeds u32 range"));
 }
 
 #[test]

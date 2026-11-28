@@ -27,7 +27,6 @@ use crate::{
 
 pub const SPEED_MPS: f64 = 8.0;
 pub const CRASH_TICKS: u32 = 2 * TICKS_PER_SECOND;
-const MIN_SUBSTEPS: u32 = 64;
 const APPROACH_GAP_M: f32 = 2.0;
 
 pub struct CrashSetup {
@@ -36,6 +35,7 @@ pub struct CrashSetup {
 }
 
 pub struct DeformableSetup {
+    pub tick_hz: u32,
     pub imported: ImportedStructure,
     pub substeps: u32,
     pub obstacles: Obstacles,
@@ -115,26 +115,29 @@ impl DeformableSetup {
         manual_drive: bool,
     ) -> Result<Self, String> {
         let imported = assemble(asset, setup.wheel_visuals(), setup.specification())?;
+        let tick_hz = setup.physics.tick_hz;
+        let minimum_substeps = setup.physics.substeps;
         let explicit_substeps = crash_structure::substeps(
             &imported.structure,
             &imported.axial_springs,
-            TICKS_PER_SECOND,
-            MIN_SUBSTEPS,
+            tick_hz,
+            minimum_substeps,
         )?;
-        let implicit_chassis_beams = manual_drive && explicit_substeps > MIN_SUBSTEPS;
+        let implicit_chassis_beams = manual_drive && explicit_substeps > minimum_substeps;
         let substeps = if implicit_chassis_beams {
-            MIN_SUBSTEPS
+            minimum_substeps
         } else {
             explicit_substeps
         };
         let alignments = setup.alignments();
         let tyres = imported
             .specification
-            .prepare(substeps * TICKS_PER_SECOND)
+            .prepare(substeps * tick_hz)
             .map_err(|error| error.to_string())?
             .with_wheel_alignments(alignments);
         let obstacles = Obstacles::new(&setup.collision, None, &target_range)?;
         Ok(Self {
+            tick_hz,
             imported,
             substeps,
             obstacles,
@@ -164,10 +167,16 @@ impl DeformableSetup {
         if self.implicit_chassis_beams {
             vehicle = vehicle.with_implicit_chassis_beams();
         }
-        let app = drive::physics_app(self.substeps, |app| {
-            app.add_plugins(DeformableVehiclePlugin);
-            configure(app);
-        });
+        let app = drive::physics_app_with_settings(
+            drive::PhysicsSettings {
+                tick_hz: self.tick_hz,
+                substeps: self.substeps,
+            },
+            |app| {
+                app.add_plugins(DeformableVehiclePlugin);
+                configure(app);
+            },
+        );
         Ok(DeformableSession {
             app,
             vehicle,
@@ -181,7 +190,7 @@ impl DeformableSetup {
     }
 }
 
-/// Committed state at one 60 Hz tick. Positions are in world metres.
+/// Committed state at one physics tick. Positions are in world metres.
 /// Chassis nodes follow the order in `SourceIndices::nodes`. Rim order is FL, FR, RL, RR.
 pub struct CrashFrame {
     pub nodes_m: Vec<DVec3>,

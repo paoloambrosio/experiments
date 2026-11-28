@@ -133,7 +133,7 @@ fn passive_shock_settling() -> Result<(), Box<dyn Error>> {
         });
         let mut chassis = Chassis::new_with_axial_springs(nodes.clone(), beams.clone(), &springs)?;
         let sample = |chassis: &mut Chassis| -> Result<f64, Box<dyn Error>> {
-            const RATE: u32 = 64 * TICKS_PER_SECOND;
+            const RATE: u32 = vehicle_scene::drive::SUBSTEPS * TICKS_PER_SECOND;
             let mut squared_speed = 0.0;
             for step in 0..3 * RATE {
                 chassis.step(1.0 / f64::from(RATE), None)?;
@@ -194,7 +194,7 @@ fn ordinary(session: &mut DeformableSession, skin: &BodySkin, weight: f64) -> Re
     for tick in 0..BENCHMARK_TICKS {
         let start = Instant::now();
         session.step(benchmark_input(tick))?;
-        if tick == 120
+        if tick == 120 * TICKS_PER_SECOND / 60
             && !session
                 .wheel_controls()
                 .iter()
@@ -202,14 +202,14 @@ fn ordinary(session: &mut DeformableSession, skin: &BodySkin, weight: f64) -> Re
         {
             return Err("throttle missed its first physics tick".into());
         }
-        if tick == 250
+        if tick == 250 * TICKS_PER_SECOND / 60
             && !session.wheel_controls()[..2]
                 .iter()
                 .all(|wheel| wheel.steer_rad > 0.0)
         {
             return Err("steering missed its first physics tick".into());
         }
-        if tick == 310
+        if tick == 310 * TICKS_PER_SECOND / 60
             && !session
                 .wheel_controls()
                 .iter()
@@ -221,13 +221,14 @@ fn ordinary(session: &mut DeformableSession, skin: &BodySkin, weight: f64) -> Re
         let start = Instant::now();
         let shape = skin.sample(&session.frame().nodes_m)?;
         skinning.push(start.elapsed().as_secs_f64());
-        if (90..120).contains(&tick) {
+        if (90 * TICKS_PER_SECOND / 60..120 * TICKS_PER_SECOND / 60).contains(&tick) {
             for (mean, reaction) in load.iter_mut().zip(session.reactions()) {
-                *mean += (reaction.normal_force.y + reaction.tangential_force.y) / 30.0;
+                *mean += (reaction.normal_force.y + reaction.tangential_force.y)
+                    / (0.5 * f64::from(TICKS_PER_SECOND));
             }
         }
         let heading = shape.pose.rotation * Vec3::Z;
-        if tick == 249 {
+        if tick == 250 * TICKS_PER_SECOND / 60 - 1 {
             before = heading;
             if session.velocity_mps().z < 3.0 {
                 return Err(format!(
@@ -236,7 +237,7 @@ fn ordinary(session: &mut DeformableSession, skin: &BodySkin, weight: f64) -> Re
                 ));
             }
         }
-        if tick == 309 {
+        if tick == 310 * TICKS_PER_SECOND / 60 - 1 {
             turn = before
                 .cross(heading)
                 .y

@@ -8,15 +8,36 @@ use serde::Deserialize;
 use vehicle_assets::ror::{
     AssetKind, TerrainImport, VehicleImport, discover_entries, load_terrain, load_vehicle,
 };
+use vehicle_scene::drive::PhysicsSettings;
 
 pub(crate) struct Config {
     path: PathBuf,
     assets: Assets,
+    pub(crate) physics: PhysicsSettings,
 }
 
 #[derive(Deserialize)]
 struct ConfigFile {
     assets: Assets,
+    #[serde(default)]
+    physics: PhysicsConfig,
+}
+
+#[derive(Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct PhysicsConfig {
+    tick_hz: u32,
+    substeps: u32,
+}
+
+impl Default for PhysicsConfig {
+    fn default() -> Self {
+        let settings = PhysicsSettings::default();
+        Self {
+            tick_hz: settings.tick_hz,
+            substeps: settings.substeps,
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -31,8 +52,17 @@ impl Config {
     pub(crate) fn read(path: &Path) -> Result<Self, String> {
         let text = fs::read_to_string(path)
             .map_err(|error| format!("cannot read config {}: {error}", path.display()))?;
-        let ConfigFile { mut assets } = toml::from_str(&text)
+        let ConfigFile {
+            mut assets,
+            physics,
+        } = toml::from_str(&text)
             .map_err(|error| format!("cannot parse config {}: {error}", path.display()))?;
+        let physics = PhysicsSettings {
+            tick_hz: physics.tick_hz,
+            substeps: physics.substeps,
+        }
+        .validate()
+        .map_err(|error| format!("config {}: {error}", path.display()))?;
         let directory = path.parent().unwrap_or_else(|| Path::new("."));
         for (key, archive) in std::iter::once(("terrain", &mut assets.terrain))
             .chain(assets.vehicle.as_mut().map(|path| ("vehicle", path)))
@@ -50,6 +80,7 @@ impl Config {
         Ok(Self {
             path: path.to_owned(),
             assets,
+            physics,
         })
     }
 
@@ -146,6 +177,44 @@ fn choose_entry<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn physics_defaults_overrides_and_validation() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("clock.toml");
+        let assets = "[assets]\nterrain = 'track.zip'\n";
+        for (suffix, expected) in [
+            ("", PhysicsSettings::default()),
+            (
+                "[physics]\ntick_hz = 60\nsubsteps = 64\n",
+                PhysicsSettings {
+                    tick_hz: 60,
+                    substeps: 64,
+                },
+            ),
+            (
+                "[physics]\ntick_hz = 240\n",
+                PhysicsSettings {
+                    tick_hz: 240,
+                    substeps: 32,
+                },
+            ),
+        ] {
+            fs::write(&path, format!("{assets}{suffix}")).unwrap();
+            assert_eq!(Config::read(&path).unwrap().physics, expected);
+        }
+        for suffix in [
+            "tick_hz = 0",
+            "substeps = 0",
+            "tick_hz = -1",
+            "substeps = 1.5",
+            "tick_hz = 4294967295\nsubsteps = 2",
+            "ticks_hz = 120",
+        ] {
+            fs::write(&path, format!("{assets}[physics]\n{suffix}\n")).unwrap();
+            assert!(Config::read(&path).is_err(), "{suffix}");
+        }
+    }
 
     #[test]
     fn resolves_paths_and_selects_entries_from_the_project_archives() {

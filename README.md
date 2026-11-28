@@ -1,5 +1,7 @@
 # Bevy Vehicle Physics
 
+Driving defaults to 120 Hz with 32 solver substeps per tick. Set `[physics].tick_hz` and `[physics].substeps` in the driving config, or use `--physics-hz` and `--substeps`. See the [configuration guide](docs/user/README.md).
+
 A Rust workspace for soft-body vehicle physics in Bevy and Avian. Replay the 1,000 kg reference car launching, turning, and braking on four live node-and-beam tyres, or study an individual tyre on a moving belt and over a step, kerb, or triangle ramp.
 
 ```sh
